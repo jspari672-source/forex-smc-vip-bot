@@ -1,0 +1,27 @@
+name: JS Forex All-Indicator Sniper
+
+on:
+  schedule:
+    # Monday se Friday har 5 minute mein automatic scan (12:30 PM se 11:30 PM IST)
+    - cron: '*/5 7-18 * * 1-5'
+  workflow_dispatch:
+
+jobs:
+  scan-forex:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Dependencies
+        run: |
+          pip install requests pandas numpy yfinance pytz
+
+      - name: Run Forex Sniper Bot
+        run: python forex_bot.py
+        
