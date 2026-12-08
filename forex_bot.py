@@ -1,5 +1,6 @@
 import os
 import time
+import math
 import requests
 import pandas as pd
 import numpy as np
@@ -32,8 +33,8 @@ FOREX_PAIRS = {
 
 IST = pytz.timezone("Asia/Kolkata")
 MAX_SESSION_SEC = 1980        # 33 minutes continuous loop per GitHub run
-SCAN_INTERVAL_SEC = 15        # Har 15 second mein fast scan
-GLOBAL_COOLDOWN_SEC = 600     # Har 10 minute mein 1 best confirm signal
+SCAN_INTERVAL_SEC = 12        # Har 12 second mein fast live scan
+GLOBAL_COOLDOWN_SEC = 600     # Exact 10 minute (600s) baad agla confirm signal
 
 
 def send_telegram(message):
@@ -78,7 +79,7 @@ def calculate_pro_indicators(df):
     ema21 = close.ewm(span=21, adjust=False).mean()
     ema50 = close.ewm(span=50, adjust=False).mean()
 
-    # 2. RSI (14)
+    # 2. RSI (14) - Wilder Smoothing
     delta = close.diff()
     gain = delta.clip(lower=0).ewm(alpha=1 / 14, adjust=False).mean()
     loss = (-delta.clip(upper=0)).ewm(alpha=1 / 14, adjust=False).mean()
@@ -207,9 +208,9 @@ def analyze_pro_setup(symbol, pair_name, htf_trend, interval="5m", expiry_label=
 
         if atr <= 0 or candle_range <= 0:
             return None
-        if body_size < (atr * 0.18) or (body_size / candle_range) < 0.25:
+        if body_size < (atr * 0.16) or (body_size / candle_range) < 0.24:
             return None
-        if float(c0["ADX"]) < 12.0:
+        if float(c0["ADX"]) < 11.5:
             return None
 
         # Dynamic Support & Resistance (Last 30 closed candles)
@@ -235,8 +236,8 @@ def analyze_pro_setup(symbol, pair_name, htf_trend, interval="5m", expiry_label=
         bull_sweep = (c0["Low"] < support and c0["Close"] > support) or (c1["Low"] < support and c1["Close"] > support)
         bear_sweep = (c0["High"] > resistance and c0["Close"] < resistance) or (c1["High"] > resistance and c1["Close"] < resistance)
 
-        near_support_bounce = abs(c0["Low"] - support) <= (atr * 1.2) and (c0["Close"] > c0["Open"])
-        near_resist_reject = abs(c0["High"] - resistance) <= (atr * 1.2) and (c0["Close"] < c0["Open"])
+        near_support_bounce = abs(c0["Low"] - support) <= (atr * 1.25) and (c0["Close"] > c0["Open"])
+        near_resist_reject = abs(c0["High"] - resistance) <= (atr * 1.25) and (c0["Close"] < c0["Open"])
 
         ema_bounce_buy = (c0["Low"] <= c0["EMA21"]) and (c0["Close"] > c0["EMA9"]) and (c0["Close"] > c0["Open"])
         ema_bounce_sell = (c0["High"] >= c0["EMA21"]) and (c0["Close"] < c0["EMA9"]) and (c0["Close"] < c0["Open"])
@@ -258,9 +259,9 @@ def analyze_pro_setup(symbol, pair_name, htf_trend, interval="5m", expiry_label=
             and c0["Close"] > c0["EMA21"]
             and c0["EMA9"] > c0["EMA21"]
             and (c0["ST_DIR"] == 1 or c0["MACD_HIST"] > 0)
-            and 42 <= c0["RSI"] <= 78
+            and 40 <= c0["RSI"] <= 78
         ):
-            score = 7.6
+            score = 7.7
             reasons = ["EMA 9/21 Bull"]
 
             if c0["ST_DIR"] == 1:
@@ -301,7 +302,7 @@ def analyze_pro_setup(symbol, pair_name, htf_trend, interval="5m", expiry_label=
 
             score = min(round(score, 1), 10.0)
 
-            if score >= 8.1 and len(reasons) >= 3:
+            if score >= 8.0 and len(reasons) >= 3:
                 tp1 = round(entry + (atr * 1.1), decimals)
                 tp2 = round(entry + (atr * 2.0), decimals)
                 sl = round(min(entry - (atr * 1.25), support - (atr * 0.25)), decimals)
@@ -335,9 +336,9 @@ def analyze_pro_setup(symbol, pair_name, htf_trend, interval="5m", expiry_label=
             and c0["Close"] < c0["EMA21"]
             and c0["EMA9"] < c0["EMA21"]
             and (c0["ST_DIR"] == -1 or c0["MACD_HIST"] < 0)
-            and 22 <= c0["RSI"] <= 58
+            and 22 <= c0["RSI"] <= 60
         ):
-            score = 7.6
+            score = 7.7
             reasons = ["EMA 9/21 Bear"]
 
             if c0["ST_DIR"] == -1:
@@ -378,7 +379,7 @@ def analyze_pro_setup(symbol, pair_name, htf_trend, interval="5m", expiry_label=
 
             score = min(round(score, 1), 10.0)
 
-            if score >= 8.1 and len(reasons) >= 3:
+            if score >= 8.0 and len(reasons) >= 3:
                 tp1 = round(entry - (atr * 1.1), decimals)
                 tp2 = round(entry - (atr * 2.0), decimals)
                 sl = round(max(entry + (atr * 1.25), resistance + (atr * 0.25)), decimals)
@@ -426,7 +427,7 @@ def format_signal_msg(sig, time_str):
         f"📐 <b>A-to-Z Setup:</b> {sig['setup']}\n"
         f"📊 <b>Strength:</b> ADX {sig['adx']} | RSI {sig['rsi']}\n"
         f"⏰ <b>Time:</b> {time_str}\n"
-        f"⏳ <i>Agla Confirm Signal 10 minute baad aayega — {sig['expiry']} expiry par entry lein!</i>"
+        f"⏳ <i>Agla Confirm Signal exact 10 minute baad aayega — {sig['expiry']} expiry par entry lein!</i>"
     )
 
 
@@ -436,11 +437,11 @@ def run_continuous_scanner():
         return
 
     start_ts = time.time()
-    last_global_signal_ts = 0
+    last_global_signal_ts = 0.0
     htf_cache = {}
-    last_htf_update = 0
+    last_htf_update = 0.0
 
-    send_telegram("🟢 <b>JS Forex AI Pro Sniper Online!</b>\nHar 10 minute mein 1 Best Confirm Signal (1 - 5 Min Trade) aayega...")
+    send_telegram("🟢 <b>JS Forex AI Pro Sniper Online!</b>\nHar 10 minute mein 1 Best A-to-Z Confirm Signal (1 - 5 Min Trade) aayega...")
 
     while (time.time() - start_ts) < MAX_SESSION_SEC:
         now_ist = datetime.now(IST)
@@ -449,12 +450,12 @@ def run_continuous_scanner():
         if not is_forex_market_open():
             break
 
-        # 10-Minute Cooldown Check
+        # Exact 10-Minute Cooldown Check (No 0s freeze bug)
         elapsed = time.time() - last_global_signal_ts
         if last_global_signal_ts > 0 and elapsed < GLOBAL_COOLDOWN_SEC:
-            remaining = int(GLOBAL_COOLDOWN_SEC - elapsed)
+            remaining = math.ceil(GLOBAL_COOLDOWN_SEC - elapsed)
             print(f"⏳ 10-Min Window Active... Agle signal mein {remaining}s baaki.")
-            time.sleep(min(SCAN_INTERVAL_SEC, remaining))
+            time.sleep(max(1, min(SCAN_INTERVAL_SEC, remaining)))
             continue
 
         # Refresh 15m bias every 5 minutes
@@ -480,8 +481,9 @@ def run_continuous_scanner():
             best_signal = max(candidates, key=lambda x: x["score_val"])
             send_telegram(format_signal_msg(best_signal, time_str))
             last_global_signal_ts = time.time()
-
-        time.sleep(SCAN_INTERVAL_SEC)
+            time.sleep(SCAN_INTERVAL_SEC)
+        else:
+            time.sleep(SCAN_INTERVAL_SEC)
 
     print("✅ 33-Minute Continuous Scan Cycle Completed Cleanly.")
 
