@@ -31,9 +31,9 @@ FOREX_PAIRS = {
 }
 
 IST = pytz.timezone("Asia/Kolkata")
-MAX_SESSION_SEC = 1980      # 33 minutes continuous loop per GitHub run
-SCAN_INTERVAL_SEC = 25      # Har 25 second mein live market scan
-PAIR_COOLDOWN_SEC = 600     # Ek hi pair/timeframe par 10 min cooldown
+MAX_SESSION_SEC = 1980        # 33 minutes continuous loop per GitHub run
+SCAN_INTERVAL_SEC = 15        # Har 15 second mein fast scan
+GLOBAL_COOLDOWN_SEC = 600     # Har 10 minute mein 1 best confirm signal
 
 
 def send_telegram(message):
@@ -78,7 +78,7 @@ def calculate_pro_indicators(df):
     ema21 = close.ewm(span=21, adjust=False).mean()
     ema50 = close.ewm(span=50, adjust=False).mean()
 
-    # 2. RSI (14) - Wilder Smoothing
+    # 2. RSI (14)
     delta = close.diff()
     gain = delta.clip(lower=0).ewm(alpha=1 / 14, adjust=False).mean()
     loss = (-delta.clip(upper=0)).ewm(alpha=1 / 14, adjust=False).mean()
@@ -186,7 +186,7 @@ def get_15m_bias(symbol):
         return 0
 
 
-def analyze_pro_setup(symbol, pair_name, htf_trend, interval="5m", expiry_label="3 - 5 MINUTES"):
+def analyze_pro_setup(symbol, pair_name, htf_trend, interval="5m", expiry_label="3 - 5 MINUTES", tf_tag="5M PRO"):
     try:
         df = yf.download(tickers=symbol, period="1d", interval=interval, progress=False)
         if df is None or len(df) < 60:
@@ -207,9 +207,9 @@ def analyze_pro_setup(symbol, pair_name, htf_trend, interval="5m", expiry_label=
 
         if atr <= 0 or candle_range <= 0:
             return None
-        if body_size < (atr * 0.22) or (body_size / candle_range) < 0.30:
+        if body_size < (atr * 0.18) or (body_size / candle_range) < 0.25:
             return None
-        if float(c0["ADX"]) < 14.0:
+        if float(c0["ADX"]) < 12.0:
             return None
 
         # Dynamic Support & Resistance (Last 30 closed candles)
@@ -251,27 +251,32 @@ def analyze_pro_setup(symbol, pair_name, htf_trend, interval="5m", expiry_label=
         stoch_bear = (c0["STOCH_K"] < c0["STOCH_D"]) and (c0["STOCH_K"] > 15)
 
         # ==========================================
-        # BUY / UP CONFIRM ENGINE (WEIGHTED CONFLUENCE)
+        # BUY / UP CONFIRM ENGINE (A-TO-Z CONFLUENCE)
         # ==========================================
         if (
             c0["Close"] > c0["Open"]
             and c0["Close"] > c0["EMA21"]
             and c0["EMA9"] > c0["EMA21"]
-            and c0["ST_DIR"] == 1
-            and c0["MACD_HIST"] > 0
-            and 45 <= c0["RSI"] <= 76
+            and (c0["ST_DIR"] == 1 or c0["MACD_HIST"] > 0)
+            and 42 <= c0["RSI"] <= 78
         ):
             score = 7.6
-            reasons = ["EMA 9/21 Bull", "Supertrend", "MACD+"]
+            reasons = ["EMA 9/21 Bull"]
 
+            if c0["ST_DIR"] == 1:
+                score += 0.3
+                reasons.append("Supertrend")
+            if c0["MACD_HIST"] > 0:
+                score += 0.3
+                reasons.append("MACD+")
             if htf_trend == 1:
-                score += 0.5
+                score += 0.4
                 reasons.append("15m Trend")
             if stoch_bull:
                 score += 0.3
                 reasons.append("Stochastic+")
             if bb_bull:
-                score += 0.3
+                score += 0.2
                 reasons.append("Bollinger+")
             if bull_sweep:
                 score += 0.5
@@ -291,17 +296,19 @@ def analyze_pro_setup(symbol, pair_name, htf_trend, interval="5m", expiry_label=
             if sr_break_up:
                 score += 0.5
                 reasons.append("Resistance Breakout")
-            if float(c0["ADX"]) >= 22:
+            if float(c0["ADX"]) >= 20:
                 score += 0.2
 
             score = min(round(score, 1), 10.0)
 
-            if score >= 8.3 and len(reasons) >= 4:
+            if score >= 8.1 and len(reasons) >= 3:
                 tp1 = round(entry + (atr * 1.1), decimals)
                 tp2 = round(entry + (atr * 2.0), decimals)
                 sl = round(min(entry - (atr * 1.25), support - (atr * 0.25)), decimals)
 
                 return {
+                    "score_val": score,
+                    "tf_tag": tf_tag,
                     "pair": pair_name,
                     "action": "BUY / UP (CALL) 🟢",
                     "expiry": expiry_label,
@@ -321,27 +328,32 @@ def analyze_pro_setup(symbol, pair_name, htf_trend, interval="5m", expiry_label=
                 }
 
         # ==========================================
-        # SELL / DOWN CONFIRM ENGINE (WEIGHTED CONFLUENCE)
+        # SELL / DOWN CONFIRM ENGINE (A-TO-Z CONFLUENCE)
         # ==========================================
         if (
             c0["Close"] < c0["Open"]
             and c0["Close"] < c0["EMA21"]
             and c0["EMA9"] < c0["EMA21"]
-            and c0["ST_DIR"] == -1
-            and c0["MACD_HIST"] < 0
-            and 24 <= c0["RSI"] <= 55
+            and (c0["ST_DIR"] == -1 or c0["MACD_HIST"] < 0)
+            and 22 <= c0["RSI"] <= 58
         ):
             score = 7.6
-            reasons = ["EMA 9/21 Bear", "Supertrend", "MACD-"]
+            reasons = ["EMA 9/21 Bear"]
 
+            if c0["ST_DIR"] == -1:
+                score += 0.3
+                reasons.append("Supertrend")
+            if c0["MACD_HIST"] < 0:
+                score += 0.3
+                reasons.append("MACD-")
             if htf_trend == -1:
-                score += 0.5
+                score += 0.4
                 reasons.append("15m Trend")
             if stoch_bear:
                 score += 0.3
                 reasons.append("Stochastic-")
             if bb_bear:
-                score += 0.3
+                score += 0.2
                 reasons.append("Bollinger-")
             if bear_sweep:
                 score += 0.5
@@ -361,17 +373,19 @@ def analyze_pro_setup(symbol, pair_name, htf_trend, interval="5m", expiry_label=
             if sr_break_dn:
                 score += 0.5
                 reasons.append("Support Breakdown")
-            if float(c0["ADX"]) >= 22:
+            if float(c0["ADX"]) >= 20:
                 score += 0.2
 
             score = min(round(score, 1), 10.0)
 
-            if score >= 8.3 and len(reasons) >= 4:
+            if score >= 8.1 and len(reasons) >= 3:
                 tp1 = round(entry - (atr * 1.1), decimals)
                 tp2 = round(entry - (atr * 2.0), decimals)
                 sl = round(max(entry + (atr * 1.25), resistance + (atr * 0.25)), decimals)
 
                 return {
+                    "score_val": score,
+                    "tf_tag": tf_tag,
                     "pair": pair_name,
                     "action": "SELL / DOWN (PUT) 🔴",
                     "expiry": expiry_label,
@@ -396,9 +410,9 @@ def analyze_pro_setup(symbol, pair_name, htf_trend, interval="5m", expiry_label=
     return None
 
 
-def format_signal_msg(sig, tf_tag, time_str):
+def format_signal_msg(sig, time_str):
     return (
-        f"🎯 <b>JS AI PRO FOREX CONFIRM ({tf_tag})</b>\n"
+        f"🎯 <b>JS AI PRO CONFIRM ({sig['tf_tag']})</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
         f"💱 <b>Pair:</b> {sig['pair']} (Live Market)\n"
         f"📈 <b>Action:</b> {sig['action']}\n"
@@ -409,10 +423,10 @@ def format_signal_msg(sig, tf_tag, time_str):
         f"⚡ <b>CONFIRM TARGET 1:</b> {sig['tp1']} (<b>+{sig['tp1_pips']} Pips</b>)\n"
         f"✅ <b>Target 2:</b> {sig['tp2']} (<b>+{sig['tp2_pips']} Pips</b>)\n"
         f"🛡️ <b>Stop-Loss:</b> {sig['sl']} (<b>-{sig['sl_pips']} Pips</b>)\n\n"
-        f"📐 <b>All-Indicator Setup:</b> {sig['setup']}\n"
+        f"📐 <b>A-to-Z Setup:</b> {sig['setup']}\n"
         f"📊 <b>Strength:</b> ADX {sig['adx']} | RSI {sig['rsi']}\n"
         f"⏰ <b>Time:</b> {time_str}\n"
-        f"💡 <i>Closed candle confirm hai — {sig['expiry']} expiry ke saath entry lein!</i>"
+        f"⏳ <i>Agla Confirm Signal 10 minute baad aayega — {sig['expiry']} expiry par entry lein!</i>"
     )
 
 
@@ -422,11 +436,11 @@ def run_continuous_scanner():
         return
 
     start_ts = time.time()
-    last_sent = {}
+    last_global_signal_ts = 0
     htf_cache = {}
     last_htf_update = 0
 
-    send_telegram("🟢 <b>JS Forex AI Pro Bot Online!</b>\n24x5 Live Scanning Shuru (1 - 5 Min Confirm Signals)...")
+    send_telegram("🟢 <b>JS Forex AI Pro Sniper Online!</b>\nHar 10 minute mein 1 Best Confirm Signal (1 - 5 Min Trade) aayega...")
 
     while (time.time() - start_ts) < MAX_SESSION_SEC:
         now_ist = datetime.now(IST)
@@ -435,30 +449,37 @@ def run_continuous_scanner():
         if not is_forex_market_open():
             break
 
-        # Refresh 15m bias every 5 minutes (fast scanning)
+        # 10-Minute Cooldown Check
+        elapsed = time.time() - last_global_signal_ts
+        if last_global_signal_ts > 0 and elapsed < GLOBAL_COOLDOWN_SEC:
+            remaining = int(GLOBAL_COOLDOWN_SEC - elapsed)
+            print(f"⏳ 10-Min Window Active... Agle signal mein {remaining}s baaki.")
+            time.sleep(min(SCAN_INTERVAL_SEC, remaining))
+            continue
+
+        # Refresh 15m bias every 5 minutes
         if (time.time() - last_htf_update) >= 300:
             for symbol in FOREX_PAIRS:
                 htf_cache[symbol] = get_15m_bias(symbol)
             last_htf_update = time.time()
 
+        # Saare 11 pairs scan karke sabse highest accuracy wala 1 signal chunein
+        candidates = []
         for symbol, pair_name in FOREX_PAIRS.items():
             htf_trend = htf_cache.get(symbol, 0)
 
-            # 1. 5-Minute Strong Confirm Signal (3 - 5 Minutes Expiry)
-            key_5m = f"{symbol}_5m"
-            if (time.time() - last_sent.get(key_5m, 0)) >= PAIR_COOLDOWN_SEC:
-                sig_5m = analyze_pro_setup(symbol, pair_name, htf_trend, interval="5m", expiry_label="3 - 5 MINUTES")
-                if sig_5m:
-                    send_telegram(format_signal_msg(sig_5m, "5M PRO", time_str))
-                    last_sent[key_5m] = time.time()
+            sig_5m = analyze_pro_setup(symbol, pair_name, htf_trend, interval="5m", expiry_label="3 - 5 MINUTES", tf_tag="5M PRO")
+            if sig_5m:
+                candidates.append(sig_5m)
 
-            # 2. 1-Minute Fast Confirm Scalp (1 - 3 Minutes Expiry)
-            key_1m = f"{symbol}_1m"
-            if (time.time() - last_sent.get(key_1m, 0)) >= PAIR_COOLDOWN_SEC:
-                sig_1m = analyze_pro_setup(symbol, pair_name, htf_trend, interval="1m", expiry_label="1 - 3 MINUTES")
-                if sig_1m:
-                    send_telegram(format_signal_msg(sig_1m, "1M FAST", time_str))
-                    last_sent[key_1m] = time.time()
+            sig_1m = analyze_pro_setup(symbol, pair_name, htf_trend, interval="1m", expiry_label="1 - 3 MINUTES", tf_tag="1M FAST")
+            if sig_1m:
+                candidates.append(sig_1m)
+
+        if candidates:
+            best_signal = max(candidates, key=lambda x: x["score_val"])
+            send_telegram(format_signal_msg(best_signal, time_str))
+            last_global_signal_ts = time.time()
 
         time.sleep(SCAN_INTERVAL_SEC)
 
@@ -467,4 +488,3 @@ def run_continuous_scanner():
 
 if __name__ == "__main__":
     run_continuous_scanner()
-    
