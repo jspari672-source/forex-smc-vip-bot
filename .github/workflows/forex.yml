@@ -2,14 +2,18 @@ name: JS Forex All-Indicator Sniper
 
 on:
   schedule:
-    # Monday se Saturday subah tak 24x5 har 5 minute mein automatic scan
-    - cron: '*/5 * * * 1-6'
+    # Monday se Saturday subah tak 24x5 lagatar overlap scan
+    - cron: '*/15 * * * 1-6'
   workflow_dispatch:
+
+concurrency:
+  group: forex-sniper-live
+  cancel-in-progress: false
 
 jobs:
   scan-forex:
     runs-on: ubuntu-latest
-    timeout-minutes: 6
+    timeout-minutes: 36
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
@@ -25,3 +29,4 @@ jobs:
 
       - name: Run Forex Sniper Bot
         run: python forex_bot.py
+        
