@@ -31,9 +31,9 @@ FOREX_PAIRS = {
 }
 
 IST = pytz.timezone("Asia/Kolkata")
-MAX_SESSION_SEC = 285       # 4 min 45 sec continuous loop per GitHub run
-SCAN_INTERVAL_SEC = 35      # Har 35 second mein live candle scan
-PAIR_COOLDOWN_SEC = 900     # Ek hi pair/timeframe par 15 min cooldown
+MAX_SESSION_SEC = 1980      # 33 minutes continuous loop per GitHub run
+SCAN_INTERVAL_SEC = 25      # Har 25 second mein live market scan
+PAIR_COOLDOWN_SEC = 600     # Ek hi pair/timeframe par 10 min cooldown
 
 
 def send_telegram(message):
@@ -104,7 +104,7 @@ def calculate_pro_indicators(df):
     macd_signal = macd_line.ewm(span=9, adjust=False).mean()
     macd_hist = macd_line - macd_signal
 
-    # 6. ATR (14) & True Supertrend (10, 3.0)
+    # 6. ATR (14) & Supertrend (10, 3.0)
     prev_c = close.shift(1)
     tr = pd.concat([
         high - low,
@@ -136,7 +136,7 @@ def calculate_pro_indicators(df):
         else:
             st_dir.iloc[i] = 1 if close.iloc[i] > upper_band.iloc[i] else -1
 
-    # 7. ADX (14) - Trend Strength Filter
+    # 7. ADX (14)
     up = high.diff()
     dn = -low.diff()
     pdm = pd.Series(np.where((up > dn) & (up > 0), up, 0.0), index=df.index)
@@ -196,21 +196,20 @@ def analyze_pro_setup(symbol, pair_name, htf_trend, interval="5m", expiry_label=
         if len(data) < 35:
             return None
 
-        # Closed Confirmed Candles Only
-        c0 = data.iloc[-2]  # Last closed confirm candle
-        c1 = data.iloc[-3]  # Previous candle
-        c2 = data.iloc[-4]  # 2 candles ago
+        # Last Closed Confirmed Candles Only
+        c0 = data.iloc[-2]
+        c1 = data.iloc[-3]
+        c2 = data.iloc[-4]
 
         atr = float(c0["ATR"])
         body_size = abs(c0["Close"] - c0["Open"])
         candle_range = c0["High"] - c0["Low"]
 
-        # Flat / Weak trend reject (Balanced ADX 15.5)
         if atr <= 0 or candle_range <= 0:
             return None
-        if body_size < (atr * 0.28) or (body_size / candle_range) < 0.35:
+        if body_size < (atr * 0.22) or (body_size / candle_range) < 0.30:
             return None
-        if float(c0["ADX"]) < 15.5:
+        if float(c0["ADX"]) < 14.0:
             return None
 
         # Dynamic Support & Resistance (Last 30 closed candles)
@@ -236,8 +235,8 @@ def analyze_pro_setup(symbol, pair_name, htf_trend, interval="5m", expiry_label=
         bull_sweep = (c0["Low"] < support and c0["Close"] > support) or (c1["Low"] < support and c1["Close"] > support)
         bear_sweep = (c0["High"] > resistance and c0["Close"] < resistance) or (c1["High"] > resistance and c1["Close"] < resistance)
 
-        near_support_bounce = abs(c0["Low"] - support) <= (atr * 1.1) and (c0["Close"] > c0["Open"])
-        near_resist_reject = abs(c0["High"] - resistance) <= (atr * 1.1) and (c0["Close"] < c0["Open"])
+        near_support_bounce = abs(c0["Low"] - support) <= (atr * 1.2) and (c0["Close"] > c0["Open"])
+        near_resist_reject = abs(c0["High"] - resistance) <= (atr * 1.2) and (c0["Close"] < c0["Open"])
 
         ema_bounce_buy = (c0["Low"] <= c0["EMA21"]) and (c0["Close"] > c0["EMA9"]) and (c0["Close"] > c0["Open"])
         ema_bounce_sell = (c0["High"] >= c0["EMA21"]) and (c0["Close"] < c0["EMA9"]) and (c0["Close"] < c0["Open"])
@@ -248,11 +247,11 @@ def analyze_pro_setup(symbol, pair_name, htf_trend, interval="5m", expiry_label=
         bb_bull = (c0["Close"] > c0["BB_MID"]) and (c0["Close"] < c0["BB_UPPER"])
         bb_bear = (c0["Close"] < c0["BB_MID"]) and (c0["Close"] > c0["BB_LOWER"])
 
-        stoch_bull = (c0["STOCH_K"] > c0["STOCH_D"]) and (c0["STOCH_K"] < 82)
-        stoch_bear = (c0["STOCH_K"] < c0["STOCH_D"]) and (c0["STOCH_K"] > 18)
+        stoch_bull = (c0["STOCH_K"] > c0["STOCH_D"]) and (c0["STOCH_K"] < 85)
+        stoch_bear = (c0["STOCH_K"] < c0["STOCH_D"]) and (c0["STOCH_K"] > 15)
 
         # ==========================================
-        # BUY / UP CONFIRM ENGINE (ALL TOP INDICATORS)
+        # BUY / UP CONFIRM ENGINE (WEIGHTED CONFLUENCE)
         # ==========================================
         if (
             c0["Close"] > c0["Open"]
@@ -260,21 +259,20 @@ def analyze_pro_setup(symbol, pair_name, htf_trend, interval="5m", expiry_label=
             and c0["EMA9"] > c0["EMA21"]
             and c0["ST_DIR"] == 1
             and c0["MACD_HIST"] > 0
-            and 48 <= c0["RSI"] <= 74
-            and stoch_bull
-            and bb_bull
-            and htf_trend >= 0
+            and 45 <= c0["RSI"] <= 76
         ):
-            tp1 = round(entry + (atr * 1.1), decimals)
-            if not sr_break_up and resistance < tp1:
-                return None
-
-            score = 8.4
-            reasons = ["EMA 9/21", "Supertrend", "MACD+", "Stoch+BB"]
+            score = 7.6
+            reasons = ["EMA 9/21 Bull", "Supertrend", "MACD+"]
 
             if htf_trend == 1:
-                score += 0.4
+                score += 0.5
                 reasons.append("15m Trend")
+            if stoch_bull:
+                score += 0.3
+                reasons.append("Stochastic+")
+            if bb_bull:
+                score += 0.3
+                reasons.append("Bollinger+")
             if bull_sweep:
                 score += 0.5
                 reasons.append("Liquidity Sweep")
@@ -291,14 +289,15 @@ def analyze_pro_setup(symbol, pair_name, htf_trend, interval="5m", expiry_label=
                 score += 0.3
                 reasons.append("EMA21 Pullback")
             if sr_break_up:
-                score += 0.4
+                score += 0.5
                 reasons.append("Resistance Breakout")
-            if float(c0["ADX"]) >= 24:
+            if float(c0["ADX"]) >= 22:
                 score += 0.2
 
             score = min(round(score, 1), 10.0)
 
-            if score >= 8.4 and len(reasons) >= 4:
+            if score >= 8.3 and len(reasons) >= 4:
+                tp1 = round(entry + (atr * 1.1), decimals)
                 tp2 = round(entry + (atr * 2.0), decimals)
                 sl = round(min(entry - (atr * 1.25), support - (atr * 0.25)), decimals)
 
@@ -322,7 +321,7 @@ def analyze_pro_setup(symbol, pair_name, htf_trend, interval="5m", expiry_label=
                 }
 
         # ==========================================
-        # SELL / DOWN CONFIRM ENGINE (ALL TOP INDICATORS)
+        # SELL / DOWN CONFIRM ENGINE (WEIGHTED CONFLUENCE)
         # ==========================================
         if (
             c0["Close"] < c0["Open"]
@@ -330,21 +329,20 @@ def analyze_pro_setup(symbol, pair_name, htf_trend, interval="5m", expiry_label=
             and c0["EMA9"] < c0["EMA21"]
             and c0["ST_DIR"] == -1
             and c0["MACD_HIST"] < 0
-            and 26 <= c0["RSI"] <= 52
-            and stoch_bear
-            and bb_bear
-            and htf_trend <= 0
+            and 24 <= c0["RSI"] <= 55
         ):
-            tp1 = round(entry - (atr * 1.1), decimals)
-            if not sr_break_dn and support > tp1:
-                return None
-
-            score = 8.4
-            reasons = ["EMA 9/21", "Supertrend", "MACD-", "Stoch+BB"]
+            score = 7.6
+            reasons = ["EMA 9/21 Bear", "Supertrend", "MACD-"]
 
             if htf_trend == -1:
-                score += 0.4
+                score += 0.5
                 reasons.append("15m Trend")
+            if stoch_bear:
+                score += 0.3
+                reasons.append("Stochastic-")
+            if bb_bear:
+                score += 0.3
+                reasons.append("Bollinger-")
             if bear_sweep:
                 score += 0.5
                 reasons.append("Liquidity Sweep")
@@ -361,14 +359,15 @@ def analyze_pro_setup(symbol, pair_name, htf_trend, interval="5m", expiry_label=
                 score += 0.3
                 reasons.append("EMA21 Pullback")
             if sr_break_dn:
-                score += 0.4
+                score += 0.5
                 reasons.append("Support Breakdown")
-            if float(c0["ADX"]) >= 24:
+            if float(c0["ADX"]) >= 22:
                 score += 0.2
 
             score = min(round(score, 1), 10.0)
 
-            if score >= 8.4 and len(reasons) >= 4:
+            if score >= 8.3 and len(reasons) >= 4:
+                tp1 = round(entry - (atr * 1.1), decimals)
                 tp2 = round(entry - (atr * 2.0), decimals)
                 sl = round(max(entry + (atr * 1.25), resistance + (atr * 0.25)), decimals)
 
@@ -413,7 +412,7 @@ def format_signal_msg(sig, tf_tag, time_str):
         f"📐 <b>All-Indicator Setup:</b> {sig['setup']}\n"
         f"📊 <b>Strength:</b> ADX {sig['adx']} | RSI {sig['rsi']}\n"
         f"⏰ <b>Time:</b> {time_str}\n"
-        f"💡 <i>Sabhi top indicators confirm hain — {sig['expiry']} expiry ke saath entry lein!</i>"
+        f"💡 <i>Closed candle confirm hai — {sig['expiry']} expiry ke saath entry lein!</i>"
     )
 
 
@@ -424,8 +423,10 @@ def run_continuous_scanner():
 
     start_ts = time.time()
     last_sent = {}
+    htf_cache = {}
+    last_htf_update = 0
 
-    print("🚀 JS Forex AI Pro Continuous Scanner Started (10 Forex Pairs + Gold)...")
+    send_telegram("🟢 <b>JS Forex AI Pro Bot Online!</b>\n24x5 Live Scanning Shuru (1 - 5 Min Confirm Signals)...")
 
     while (time.time() - start_ts) < MAX_SESSION_SEC:
         now_ist = datetime.now(IST)
@@ -434,8 +435,14 @@ def run_continuous_scanner():
         if not is_forex_market_open():
             break
 
+        # Refresh 15m bias every 5 minutes (fast scanning)
+        if (time.time() - last_htf_update) >= 300:
+            for symbol in FOREX_PAIRS:
+                htf_cache[symbol] = get_15m_bias(symbol)
+            last_htf_update = time.time()
+
         for symbol, pair_name in FOREX_PAIRS.items():
-            htf_trend = get_15m_bias(symbol)
+            htf_trend = htf_cache.get(symbol, 0)
 
             # 1. 5-Minute Strong Confirm Signal (3 - 5 Minutes Expiry)
             key_5m = f"{symbol}_5m"
@@ -455,8 +462,9 @@ def run_continuous_scanner():
 
         time.sleep(SCAN_INTERVAL_SEC)
 
-    print("✅ 5-Minute Continuous Scan Cycle Completed Cleanly.")
+    print("✅ 33-Minute Continuous Scan Cycle Completed Cleanly.")
 
 
 if __name__ == "__main__":
     run_continuous_scanner()
+    
