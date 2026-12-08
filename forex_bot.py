@@ -205,12 +205,12 @@ def analyze_pro_setup(symbol, pair_name, htf_trend, interval="5m", expiry_label=
         body_size = abs(c0["Close"] - c0["Open"])
         candle_range = c0["High"] - c0["Low"]
 
-        # Flat / Weak trend reject
+        # Flat / Weak trend reject (Balanced ADX 15.5)
         if atr <= 0 or candle_range <= 0:
             return None
-        if body_size < (atr * 0.30) or (body_size / candle_range) < 0.38:
+        if body_size < (atr * 0.28) or (body_size / candle_range) < 0.35:
             return None
-        if float(c0["ADX"]) < 18.0:
+        if float(c0["ADX"]) < 15.5:
             return None
 
         # Dynamic Support & Resistance (Last 30 closed candles)
@@ -260,7 +260,7 @@ def analyze_pro_setup(symbol, pair_name, htf_trend, interval="5m", expiry_label=
             and c0["EMA9"] > c0["EMA21"]
             and c0["ST_DIR"] == 1
             and c0["MACD_HIST"] > 0
-            and 50 <= c0["RSI"] <= 72
+            and 48 <= c0["RSI"] <= 74
             and stoch_bull
             and bb_bull
             and htf_trend >= 0
@@ -298,7 +298,7 @@ def analyze_pro_setup(symbol, pair_name, htf_trend, interval="5m", expiry_label=
 
             score = min(round(score, 1), 10.0)
 
-            if score >= 8.8 and len(reasons) >= 5:
+            if score >= 8.4 and len(reasons) >= 4:
                 tp2 = round(entry + (atr * 2.0), decimals)
                 sl = round(min(entry - (atr * 1.25), support - (atr * 0.25)), decimals)
 
@@ -330,7 +330,7 @@ def analyze_pro_setup(symbol, pair_name, htf_trend, interval="5m", expiry_label=
             and c0["EMA9"] < c0["EMA21"]
             and c0["ST_DIR"] == -1
             and c0["MACD_HIST"] < 0
-            and 28 <= c0["RSI"] <= 50
+            and 26 <= c0["RSI"] <= 52
             and stoch_bear
             and bb_bear
             and htf_trend <= 0
@@ -368,7 +368,7 @@ def analyze_pro_setup(symbol, pair_name, htf_trend, interval="5m", expiry_label=
 
             score = min(round(score, 1), 10.0)
 
-            if score >= 8.8 and len(reasons) >= 5:
+            if score >= 8.4 and len(reasons) >= 4:
                 tp2 = round(entry - (atr * 2.0), decimals)
                 sl = round(max(entry + (atr * 1.25), resistance + (atr * 0.25)), decimals)
 
