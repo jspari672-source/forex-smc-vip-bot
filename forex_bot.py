@@ -1,22 +1,20 @@
 import os
+import json
 import time
 import math
 import requests
 import pandas as pd
 import numpy as np
 import yfinance as yf
-from datetime import datetime
+from datetime import datetime, timedelta
 import pytz
 
 # ==========================================
-# 1. TELEGRAM CONFIGURATION
+# 1. TELEGRAM & A-TO-Z PRO CONFIGURATION
 # ==========================================
 BOT_TOKEN = os.getenv("FOREX_BOT_TOKEN", "9205333567:AAE0eDaA-7SOXPIaI3b34vpwj6qGLhgvDfE").strip()
 CHAT_ID = os.getenv("FOREX_CHAT_ID", "8614440597").strip()
 
-# ==========================================
-# 2. TOP 10 FOREX PAIRS + GOLD (XAU/USD)
-# ==========================================
 FOREX_PAIRS = {
     "EURUSD=X": "EUR/USD",
     "GBPUSD=X": "GBP/USD",
@@ -34,7 +32,27 @@ FOREX_PAIRS = {
 IST = pytz.timezone("Asia/Kolkata")
 MAX_SESSION_SEC = 1980        # 33 minutes continuous loop per GitHub run
 SCAN_INTERVAL_SEC = 12        # Har 12 second mein fast live candle scan
-GLOBAL_COOLDOWN_SEC = 600     # Har 10 minute mein 1 best confirm signal
+GLOBAL_COOLDOWN_SEC = 600     # Exact 10 minute (600s) mein sirf 1 confirm signal
+PAIR_COOLDOWN_SEC = 1800      # Ek hi pair par 30 minute tak repeat signal nahi
+STATE_FILE = "forex_sniper_state.json"
+
+
+def load_state():
+    if os.path.exists(STATE_FILE):
+        try:
+            with open(STATE_FILE, "r") as f:
+                return json.load(f)
+        except Exception:
+            pass
+    return {"last_global_ts": 0.0, "pair_last_ts": {}, "used_candles": {}}
+
+
+def save_state(state):
+    try:
+        with open(STATE_FILE, "w") as f:
+            json.dump(state, f, indent=2)
+    except Exception as e:
+        print(f"State Save Error: {e}")
 
 
 def send_telegram(message):
@@ -168,35 +186,39 @@ def calculate_pro_indicators(df):
     }).dropna()
 
 
-def get_15m_bias(symbol):
-    """15-Minute Higher Timeframe Trend + Momentum Filter"""
+def get_htf_bias(symbol):
+    """15m + 1H Dual Higher Timeframe Trend Confirmation"""
     try:
         df_15m = yf.download(tickers=symbol, period="2d", interval="15m", progress=False)
-        if df_15m is None or len(df_15m) < 55:
+        df_1h = yf.download(tickers=symbol, period="5d", interval="1h", progress=False)
+        if df_15m is None or len(df_15m) < 55 or df_1h is None or len(df_1h) < 55:
             return 0
-        data_15m = calculate_pro_indicators(df_15m)
-        if len(data_15m) < 5:
+
+        d15 = calculate_pro_indicators(df_15m)
+        d1h = calculate_pro_indicators(df_1h)
+        if len(d15) < 5 or len(d1h) < 5:
             return 0
-        c15 = data_15m.iloc[-2]  # Closed 15m candle
-        if (
-            c15["Close"] > c15["EMA50"]
-            and c15["EMA21"] > c15["EMA50"]
-            and c15["ST_DIR"] == 1
-        ):
+
+        c15 = d15.iloc[-2]
+        c1h = d1h.iloc[-2]
+
+        bull_15m = c15["Close"] > c15["EMA50"] and c15["EMA21"] > c15["EMA50"] and c15["ST_DIR"] == 1
+        bull_1h = c1h["Close"] > c1h["EMA21"] and c1h["ST_DIR"] == 1
+
+        bear_15m = c15["Close"] < c15["EMA50"] and c15["EMA21"] < c15["EMA50"] and c15["ST_DIR"] == -1
+        bear_1h = c1h["Close"] < c1h["EMA21"] and c1h["ST_DIR"] == -1
+
+        if bull_15m and bull_1h:
             return 1
-        elif (
-            c15["Close"] < c15["EMA50"]
-            and c15["EMA21"] < c15["EMA50"]
-            and c15["ST_DIR"] == -1
-        ):
+        elif bear_15m and bear_1h:
             return -1
         return 0
     except Exception:
         return 0
 
 
-def analyze_pro_setup(symbol, pair_name, htf_trend):
-    """Smart 5 MIN vs 10 MIN Anti-Loss Confirm Engine"""
+def analyze_pro_setup(symbol, pair_name, htf_trend, last_used_candle):
+    """A-to-Z Pro Confirm Engine (5m + 15m + 1H + SMC + Anti-Trap)"""
     try:
         df = yf.download(tickers=symbol, period="1d", interval="5m", progress=False)
         if df is None or len(df) < 60:
@@ -210,18 +232,28 @@ def analyze_pro_setup(symbol, pair_name, htf_trend):
         c0 = data.iloc[-2]  # Last closed confirm candle
         c1 = data.iloc[-3]  # Previous candle
         c2 = data.iloc[-4]  # 2 candles ago
+        candle_id = str(c0.name)
+
+        # 1. Duplicate Candle & Stale Feed Guard
+        if last_used_candle == candle_id:
+            return None
+
+        now_utc = pd.Timestamp.now(tz="UTC")
+        c0_ts = c0.name if c0.name.tzinfo is not None else c0.name.tz_localize("UTC")
+        if (now_utc - c0_ts).total_seconds() > 720:  # 12 min se purani candle skip
+            return None
 
         atr = float(c0["ATR"])
         body_size = abs(c0["Close"] - c0["Open"])
         candle_range = c0["High"] - c0["Low"]
         adx_val = float(c0["ADX"])
 
-        # 1. Sideways / Weak Market Reject
+        # 2. Strict Sideways / Weak Candle Reject (ADX >= 22.0)
         if atr <= 0 or candle_range <= 0:
             return None
-        if body_size < (atr * 0.30) or (body_size / candle_range) < 0.42:
+        if body_size < (atr * 0.35) or (body_size / candle_range) < 0.45:
             return None
-        if adx_val < 18.0:
+        if adx_val < 22.0:
             return None
 
         # Dynamic Support & Resistance (Last 30 closed candles)
@@ -256,16 +288,16 @@ def analyze_pro_setup(symbol, pair_name, htf_trend):
         bb_bull = (c0["Close"] > c0["BB_MID"]) and (c0["Close"] < c0["BB_UPPER"])
         bb_bear = (c0["Close"] < c0["BB_MID"]) and (c0["Close"] > c0["BB_LOWER"])
 
-        stoch_bull = (c0["STOCH_K"] > c0["STOCH_D"]) and (c0["STOCH_K"] < 78)
-        stoch_bear = (c0["STOCH_K"] < c0["STOCH_D"]) and (c0["STOCH_K"] > 22)
+        stoch_bull = (c0["STOCH_K"] > c0["STOCH_D"]) and (c0["STOCH_K"] < 75)
+        stoch_bear = (c0["STOCH_K"] < c0["STOCH_D"]) and (c0["STOCH_K"] > 25)
 
-        # Smart Expiry Selection: Fast Breakout/Momentum = 5 MIN, Steady Trend = 10 MIN
-        if adx_val >= 23.0 or sr_break_up or sr_break_dn or bull_sweep or bear_sweep:
+        # Smart Expiry Selection
+        if adx_val >= 25.0 or sr_break_up or sr_break_dn or bull_sweep or bear_sweep:
             trade_time = "5 MINUTES (Timer: 00:05)"
-            short_time = "5 MIN TRADE"
+            short_time = "5 MIN PRO"
         else:
             trade_time = "10 MINUTES (Timer: 00:10)"
-            short_time = "10 MIN TRADE"
+            short_time = "10 MIN PRO"
 
         # ==========================================
         # BUY / UP CONFIRM ENGINE
@@ -278,16 +310,20 @@ def analyze_pro_setup(symbol, pair_name, htf_trend):
             and c0["ST_DIR"] == 1
             and c0["MACD_HIST"] > 0
             and c0["MACD_HIST"] >= c1["MACD_HIST"]
-            and 50 <= c0["RSI"] <= 68
+            and 52 <= c0["RSI"] <= 67          # Strict Overbought Protection
             and stoch_bull
             and bb_bull
         ):
             # Resistance Trap Check
-            if not sr_break_up and (resistance - entry) < (atr * 1.5):
+            if not sr_break_up and (resistance - entry) < (atr * 1.6):
                 return None
 
-            score = 8.7
-            reasons = ["15m Trend", "EMA 9/21/50", "Supertrend", "MACD+BB"]
+            # Kam se kam 1 SMC ya Price Action Trigger hona zaroori hai
+            if not (bull_sweep or bull_ob or bull_fvg or ema_bounce_buy or sr_break_up):
+                return None
+
+            score = 8.9
+            reasons = ["1H+15m Trend", "EMA 9/21/50", "Supertrend", "MACD+BB"]
 
             if bull_sweep:
                 score += 0.4
@@ -304,7 +340,7 @@ def analyze_pro_setup(symbol, pair_name, htf_trend):
             if sr_break_up:
                 score += 0.4
                 reasons.append("Clean Breakout")
-            if adx_val >= 24:
+            if adx_val >= 25:
                 score += 0.2
 
             score = min(round(score, 1), 10.0)
@@ -314,6 +350,7 @@ def analyze_pro_setup(symbol, pair_name, htf_trend):
 
             return {
                 "score_val": score,
+                "candle_id": candle_id,
                 "short_time": short_time,
                 "trade_time": trade_time,
                 "pair": pair_name,
@@ -344,16 +381,20 @@ def analyze_pro_setup(symbol, pair_name, htf_trend):
             and c0["ST_DIR"] == -1
             and c0["MACD_HIST"] < 0
             and c0["MACD_HIST"] <= c1["MACD_HIST"]
-            and 32 <= c0["RSI"] <= 50
+            and 33 <= c0["RSI"] <= 48          # Strict Oversold Protection
             and stoch_bear
             and bb_bear
         ):
             # Support Trap Check
-            if not sr_break_dn and (entry - support) < (atr * 1.5):
+            if not sr_break_dn and (entry - support) < (atr * 1.6):
                 return None
 
-            score = 8.7
-            reasons = ["15m Trend", "EMA 9/21/50", "Supertrend", "MACD+BB"]
+            # Kam se kam 1 SMC ya Price Action Trigger hona zaroori hai
+            if not (bear_sweep or bear_ob or bear_fvg or ema_bounce_sell or sr_break_dn):
+                return None
+
+            score = 8.9
+            reasons = ["1H+15m Trend", "EMA 9/21/50", "Supertrend", "MACD+BB"]
 
             if bear_sweep:
                 score += 0.4
@@ -370,7 +411,7 @@ def analyze_pro_setup(symbol, pair_name, htf_trend):
             if sr_break_dn:
                 score += 0.4
                 reasons.append("Clean Breakdown")
-            if adx_val >= 24:
+            if adx_val >= 25:
                 score += 0.2
 
             score = min(round(score, 1), 10.0)
@@ -380,6 +421,7 @@ def analyze_pro_setup(symbol, pair_name, htf_trend):
 
             return {
                 "score_val": score,
+                "candle_id": candle_id,
                 "short_time": short_time,
                 "trade_time": trade_time,
                 "pair": pair_name,
@@ -405,9 +447,11 @@ def analyze_pro_setup(symbol, pair_name, htf_trend):
     return None
 
 
-def format_signal_msg(sig, time_str):
+def format_signal_msg(sig, now_ist):
+    time_str = now_ist.strftime("%I:%M:%S %p IST")
+    next_time_str = (now_ist + timedelta(seconds=GLOBAL_COOLDOWN_SEC)).strftime("%I:%M:%S %p IST")
     return (
-        f"🎯 <b>JS AI CONFIRM ({sig['short_time']})</b>\n"
+        f"🎯 <b>JS AI PRO CONFIRM ({sig['short_time']})</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
         f"💱 <b>Pair:</b> {sig['pair']} (Live Market)\n"
         f"📈 <b>Action:</b> {sig['action']}\n"
@@ -421,7 +465,7 @@ def format_signal_msg(sig, time_str):
         f"📐 <b>A-to-Z Setup:</b> {sig['setup']}\n"
         f"📊 <b>Strength:</b> ADX {sig['adx']} | RSI {sig['rsi']}\n"
         f"⏰ <b>Time:</b> {time_str}\n"
-        f"💡 <i>Quotex mein exact <b>{sig['trade_time']}</b> lagakar abhi entry lein!</i>"
+        f"⏳ <i>Agla Confirm Signal exact 10 minute baad ({next_time_str}) aayega — <b>{sig['trade_time']}</b> par entry lein!</i>"
     )
 
 
@@ -430,49 +474,60 @@ def run_continuous_scanner():
         print("Weekend / OTC Closed. Skipping scan.")
         return
 
+    state = load_state()
     start_ts = time.time()
-    last_global_signal_ts = 0.0
     htf_cache = {}
     last_htf_update = 0.0
 
-    send_telegram("🟢 <b>JS Forex AI Sniper Online!</b>\nHar signal mein saaf likha aayega ki ye trade <b>5 MINUTES</b> ka hai ya <b>10 MINUTES</b> ka...")
+    send_telegram("🟢 <b>JS Forex AI Pro Sniper Online!</b>\nHar 10 minute mein sirf 1 best A-to-Z Confirm Signal (<b>5 MIN</b> ya <b>10 MIN</b>) aayega...")
 
     while (time.time() - start_ts) < MAX_SESSION_SEC:
         now_ist = datetime.now(IST)
-        time_str = now_ist.strftime("%I:%M:%S %p IST")
+        now_epoch = time.time()
 
         if not is_forex_market_open():
             break
 
-        # Exact 10-Minute Cooldown Check
-        elapsed = time.time() - last_global_signal_ts
-        if last_global_signal_ts > 0 and elapsed < GLOBAL_COOLDOWN_SEC:
+        # 1. Exact 10-Minute Persistent Global Cooldown Check
+        elapsed = now_epoch - float(state.get("last_global_ts", 0.0))
+        if elapsed < GLOBAL_COOLDOWN_SEC:
             remaining = math.ceil(GLOBAL_COOLDOWN_SEC - elapsed)
-            print(f"⏳ 10-Min Trade Window Active... Agle signal mein {remaining}s baaki.")
+            print(f"⏳ 10-Min Cooldown Active... Agla confirm signal {remaining}s baad check hoga.")
             time.sleep(max(1, min(SCAN_INTERVAL_SEC, remaining)))
             continue
 
-        # Refresh 15m bias every 5 minutes
-        if (time.time() - last_htf_update) >= 300:
+        # 2. Refresh 15m + 1H Dual Bias every 5 minutes
+        if (now_epoch - last_htf_update) >= 300:
             for symbol in FOREX_PAIRS:
-                htf_cache[symbol] = get_15m_bias(symbol)
-            last_htf_update = time.time()
+                htf_cache[symbol] = get_htf_bias(symbol)
+            last_htf_update = now_epoch
 
-        # Saare 11 pairs scan karke sabse highest accuracy wala 1 signal chunein
+        # 3. Saare 11 pairs scan karke SIRF #1 Highest Accuracy wala Confirm Signal chunein
         candidates = []
         for symbol, pair_name in FOREX_PAIRS.items():
             htf_trend = htf_cache.get(symbol, 0)
             if htf_trend == 0:
                 continue
 
-            sig = analyze_pro_setup(symbol, pair_name, htf_trend)
+            # Same pair 30-min cooldown check
+            pair_last = float(state.get("pair_last_ts", {}).get(pair_name, 0.0))
+            if (now_epoch - pair_last) < PAIR_COOLDOWN_SEC:
+                continue
+
+            last_candle = state.get("used_candles", {}).get(pair_name, "")
+            sig = analyze_pro_setup(symbol, pair_name, htf_trend, last_candle)
             if sig:
                 candidates.append(sig)
 
         if candidates:
             best_signal = max(candidates, key=lambda x: x["score_val"])
-            send_telegram(format_signal_msg(best_signal, time_str))
-            last_global_signal_ts = time.time()
+            send_telegram(format_signal_msg(best_signal, now_ist))
+
+            # Save exact timestamps so next signal comes strictly after 10 minutes
+            state["last_global_ts"] = time.time()
+            state.setdefault("pair_last_ts", {})[best_signal["pair"]] = state["last_global_ts"]
+            state.setdefault("used_candles", {})[best_signal["pair"]] = best_signal["candle_id"]
+            save_state(state)
 
         time.sleep(SCAN_INTERVAL_SEC)
 
