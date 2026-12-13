@@ -16,8 +16,8 @@ import pandas as pd
 import requests
 
 BASE_DIR = Path(__file__).resolve().parent
-TOKEN = os.getenv("TELEGRAM_TOKEN", "9205333567:AAE0eDaA-7SOXPIaI3b34vpwj6qGLhgvDfE").strip()
-CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "8614440597").strip()
+TOKEN = os.getenv("TELEGRAM_TOKEN", "").strip()
+CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 CAPITAL = float(os.getenv("CAPITAL", "1000"))
 RISK_PCT = float(os.getenv("RISK_PCT", "1.0"))
 ALLOW_SHORT = os.getenv("ALLOW_SHORT", "0") == "1"
@@ -43,6 +43,11 @@ COINS = ["BTC","ETH","SOL","BNB","XRP","DOGE","ADA","TRX","AVAX","LINK","DOT","L
          "SUI","APT","ARB","OP","INJ","AAVE","UNI","ATOM","FIL","HBAR","XLM","ETC","RENDER","FET",
          "TIA","SEI","ONDO","PEPE","WIF","TAO"]
 PAIRS = [c + "USDT" for c in COINS]
+
+E_STOP = "\U0001F6D1"
+E_LOCK = "\U0001F512"
+E_GREEN = "\U0001F7E2"
+E_RED = "\U0001F534"
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
@@ -343,11 +348,11 @@ def track_open(st):
         done = False
         for _, c in new.iterrows():
             if (k == 1 and c["low"] <= t["sl"]) or (k == -1 and c["high"] >= t["sl"]):
-                tg(f"{'ðŸ›‘' if t['hit']==0 else 'ðŸ”’'} {t['pair']} SL/Trail hit @ {fp(t['sl'])} (targets hit: {t['hit']}/3)")
+                tg(f"{E_STOP if t['hit']==0 else E_LOCK} {t['pair']} SL/Trail hit @ {fp(t['sl'])} (targets hit: {t['hit']}/3)")
                 done = True
                 break
             while t["hit"] < 3 and ((k == 1 and c["high"] >= t["targets"][t["hit"]]) or (k == -1 and c["low"] <= t["targets"][t["hit"]])):
-                tg(f"ðŸŽ¯ {t['pair']} T{t['hit']+1} hit @ {fp(t['targets'][t['hit']])}")
+                tg(f"\U0001F3AF {t['pair']} T{t['hit']+1} hit @ {fp(t['targets'][t['hit']])}")
                 if t["hit"] == 0:
                     t["sl"] = t["entry"]
                 t["hit"] += 1
@@ -358,7 +363,7 @@ def track_open(st):
             t["last_ts"] = int(new["ts"].iloc[-1])
         if (time.time() * 1000 - t["opened"]) > TIME_STOP_BARS * 900_000:
             done = True
-            tg(f"â±ï¸ {t['pair']} time-stop: trade band karein (market price par)")
+            tg(f"\U000023F1 {t['pair']} time-stop: trade band karein (market price par)")
         if not done:
             keep.append(t)
     st["open"] = keep
@@ -388,17 +393,17 @@ def send_signal(st, s):
     st["open"].append({"pair": s["pair"], "side": s["side"], "entry": s["entry"], "sl": s["sl"], "targets": s["targets"],
                        "hit": 0, "last_ts": s["ts"], "opened": int(time.time() * 1000)})
     pct = lambda x: abs(x - s["entry"]) / s["entry"] * 100
-    msg = (f"{'ðŸŸ¢' if s['side']=='LONG' else 'ðŸ”´'} <b>COINPULSE 360 INTRADAY PRO ({s['score']}/10)</b> #{st['count']}/{DAILY_LIMIT}\n\n"
-           f"ðŸª™ <b>{s['pair']}</b> | <b>{s['side']}</b> (Intraday, max 12h)\n"
-           f"ðŸ’° Entry: <b>{fp(s['entry'])}</b>\n"
-           f"ðŸ›¡ï¸ SL: <b>{fp(s['sl'])}</b> (-{pct(s['sl']):.2f}%)\n"
-           f"ðŸŽ¯ T1 {fp(s['targets'][0])} (+{pct(s['targets'][0]):.2f}%) - 50% book, SL entry par\n"
-           f"ðŸŽ¯ T2 {fp(s['targets'][1])} (+{pct(s['targets'][1]):.2f}%) - 25% book\n"
-           f"ðŸŽ¯ T3 {fp(s['targets'][2])} (+{pct(s['targets'][2]):.2f}%) - 25% book\n"
-           f"ðŸ“ Qty (risk {RISK_PCT}% of {CAPITAL:.0f}): <b>{qty:.4f}</b>\n"
-           f"ðŸ“ˆ ADX {s['adx']} | RSI {s['rsi']} | Vol x{s['vol']}\n"
-           f"âœ… 4H+1H trend, VWAP, 15m sweep + displacement\n"
-           f"âš ï¸ Profit ki guarantee nahi. Sirf risk wali raqam lagayein.")
+    msg = (f"{E_GREEN if s['side']=='LONG' else E_RED} <b>COINPULSE 360 INTRADAY PRO ({s['score']}/10)</b> #{st['count']}/{DAILY_LIMIT}\n\n"
+           f"\U0001FA99 <b>{s['pair']}</b> | <b>{s['side']}</b> (Intraday, max 12h)\n"
+           f"\U0001F4B0 Entry: <b>{fp(s['entry'])}</b>\n"
+           f"\U0001F6E1 SL: <b>{fp(s['sl'])}</b> (-{pct(s['sl']):.2f}%)\n"
+           f"\U0001F3AF T1 {fp(s['targets'][0])} (+{pct(s['targets'][0]):.2f}%) - 50% book, SL entry par\n"
+           f"\U0001F3AF T2 {fp(s['targets'][1])} (+{pct(s['targets'][1]):.2f}%) - 25% book\n"
+           f"\U0001F3AF T3 {fp(s['targets'][2])} (+{pct(s['targets'][2]):.2f}%) - 25% book\n"
+           f"\U0001F4D0 Qty (risk {RISK_PCT}% of {CAPITAL:.0f}): <b>{qty:.4f}</b>\n"
+           f"\U0001F4C8 ADX {s['adx']} | RSI {s['rsi']} | Vol x{s['vol']}\n"
+           f"\U00002705 4H+1H trend, VWAP, 15m sweep + displacement\n"
+           f"\U000026A0 Profit ki guarantee nahi. Sirf risk wali raqam lagayein.")
     tg(msg)
 
 
@@ -419,10 +424,13 @@ def run_once():
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--once", action="store_true")
+    ap.add_argument("--test", action="store_true")
     ap.add_argument("--loop", action="store_true")
     ap.add_argument("--backtest", nargs=2, metavar=("PAIR", "DAYS"))
     a = ap.parse_args()
-    if a.backtest:
+    if a.test:
+        tg("\U00002705 COINPULSE 360 test message: Telegram connection sahi hai.")
+    elif a.backtest:
         backtest(a.backtest[0].upper(), int(a.backtest[1]))
     elif a.loop:
         while True:
