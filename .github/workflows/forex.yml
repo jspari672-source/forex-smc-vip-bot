@@ -15,14 +15,13 @@ concurrency:
 jobs:
   run-bot:
     runs-on: ubuntu-latest
-    timeout-minutes: 6
+    timeout-minutes: 8
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-          
 
       - name: Install packages
         run: pip install pandas numpy requests
@@ -33,7 +32,7 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           CAPITAL: "1000"
           RISK_PCT: "0.5"
-          MIN_SCORE: "8"
+          MIN_SCORE: "6"
         run: python forex_bot.py --once
 
       - name: Save state
