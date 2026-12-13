@@ -16,8 +16,8 @@ import pandas as pd
 import requests
 
 BASE_DIR = Path(__file__).resolve().parent
-TOKEN = os.getenv("TELEGRAM_TOKEN", "").strip()
-CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+TOKEN = os.getenv("TELEGRAM_TOKEN", "9205333567:AAE0eDaA-7SOXPIaI3b34vpwj6qGLhgvDfE").strip()
+CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "8614440597").strip()
 CAPITAL = float(os.getenv("CAPITAL", "1000"))
 RISK_PCT = float(os.getenv("RISK_PCT", "1.0"))
 ALLOW_SHORT = os.getenv("ALLOW_SHORT", "0") == "1"
