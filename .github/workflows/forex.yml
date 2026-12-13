@@ -2,31 +2,45 @@ name: COINPULSE 360 INTRADAY PRO BOT
 
 on:
   schedule:
-    # Monday se Saturday subah tak 24x5 lagatar overlap scan
-    - cron: '*/15 * * * 1-6'
+    - cron: "*/10 * * * *"
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 concurrency:
-  group: forex-sniper-live
+  group: coinpulse360
   cancel-in-progress: false
 
 jobs:
-  scan-forex:
+  run-bot:
     runs-on: ubuntu-latest
-    timeout-minutes: 36
+    timeout-minutes: 8
     steps:
-      - name: Checkout Repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Set up Python 3.11
-        uses: actions/setup-python@v5
+      - uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: "3.11"
+          cache: "pip"
 
-      - name: Install Dependencies
+      - name: Install packages
+        run: pip install pandas numpy requests
+
+      - name: Run bot
+        env:
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          CAPITAL: "1000"
+          RISK_PCT: "0.5"
+          MIN_SCORE: "8"
+        run: python forex_bot.py --once
+
+      - name: Save state
         run: |
-          pip install requests pandas numpy yfinance pytz
-
-      - name: Run Forex Sniper Bot
-        run: python forex_bot.py
-        
+          if [ -f intraday_state.json ]; then
+            git config user.name "coinpulse-bot"
+            git config user.email "bot@users.noreply.github.com"
+            git add intraday_state.json
+            git diff --cached --quiet || (git commit -m "state update [skip ci]" && git pull --rebase && git push)
+          fi
