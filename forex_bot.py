@@ -1,3 +1,4 @@
+
 """
 COINPULSE 360 INTRADAY PRO BOT  (15m entry | 1H + 4H trend | Liquidity Sweep)
 - Signal bot + built-in BACKTEST. Ye khud trade nahi karta.
@@ -15,8 +16,8 @@ import pandas as pd
 import requests
 
 BASE_DIR = Path(__file__).resolve().parent
-TOKEN = os.getenv("TELEGRAM_TOKEN", "9205333567:AAE0eDaA-7SOXPIaI3b34vpwj6qGLhgvDfE").strip()
-CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "8614440597").strip()
+TOKEN = os.getenv("TELEGRAM_TOKEN", "").strip()
+CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 CAPITAL = float(os.getenv("CAPITAL", "1000"))
 RISK_PCT = float(os.getenv("RISK_PCT", "1.0"))
 ALLOW_SHORT = os.getenv("ALLOW_SHORT", "0") == "1"
@@ -24,7 +25,7 @@ ALLOW_SHORT = os.getenv("ALLOW_SHORT", "0") == "1"
 STATE_FILE = BASE_DIR / "intraday_state.json"
 IST = timezone(timedelta(hours=5, minutes=30))
 
-MIN_SCORE = 8
+MIN_SCORE = int(os.getenv("MIN_SCORE", "8"))
 DAILY_LIMIT = 15
 SIGNALS_PER_SCAN = 3
 SCAN_EVERY_SEC = 600
