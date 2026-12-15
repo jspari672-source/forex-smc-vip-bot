@@ -1,4 +1,4 @@
-name: COINPULSE 360 INTRADAY PRO BOT
+name: FOREX FULL-CONFLUENCE 48-BOT
 
 on:
   schedule:
@@ -9,7 +9,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: coinpulse360
+  group: forex-confluence-bot
   cancel-in-progress: false
 
 jobs:
@@ -24,22 +24,18 @@ jobs:
           python-version: "3.11"
 
       - name: Install packages
-        run: pip install pandas numpy requests
+        run: pip install pandas numpy requests yfinance
 
       - name: Run bot
         env:
-          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          CAPITAL: "1000"
-          RISK_PCT: "0.5"
-          MIN_SCORE: "6"
-        run: python forex_bot.py --once
+          GITHUB_ACTIONS: "true"
+        run: python forex_bot.py
 
       - name: Save state
         run: |
-          if [ -f intraday_state.json ]; then
-            git config user.name "coinpulse-bot"
+          if [ -f forex_full_state.json ]; then
+            git config user.name "forex-bot"
             git config user.email "bot@users.noreply.github.com"
-            git add intraday_state.json
+            git add forex_full_state.json
             git diff --cached --quiet || (git commit -m "state update [skip ci]" && git pull --rebase && git push)
           fi
