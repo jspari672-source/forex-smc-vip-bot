@@ -1,444 +1,435 @@
-
-"""
-COINPULSE 360 INTRADAY PRO BOT  (15m entry | 1H + 4H trend | Liquidity Sweep)
-- Signal bot + built-in BACKTEST. Ye khud trade nahi karta.
-- Default: sirf LONG (spot). SHORT ke liye ALLOW_SHORT=1 (futures, deen ke hisab se aalim se poochein).
-Run:  python bot.py --once            (cron: har 10 min)
-      python bot.py --loop            (server par lagatar)
-      python bot.py --backtest BTCUSDT 90   (pichhle 90 din ka test)
-"""
-import os, sys, json, time, logging, argparse
-from datetime import datetime, timezone, timedelta
+import os
+import time
+import json
+import logging
 from pathlib import Path
-from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone, timedelta
 import numpy as np
 import pandas as pd
 import requests
+import yfinance as yf
 
-BASE_DIR = Path(__file__).resolve().parent
-TOKEN = os.getenv("TELEGRAM_TOKEN", "9205333567:AAE0eDaA-7SOXPIaI3b34vpwj6qGLhgvDfE").strip()
-CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "8614440597").strip()
-CAPITAL = float(os.getenv("CAPITAL", "1000"))
-RISK_PCT = float(os.getenv("RISK_PCT", "1.0"))
-ALLOW_SHORT = os.getenv("ALLOW_SHORT", "0") == "1"
+logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 
-STATE_FILE = BASE_DIR / "intraday_state.json"
-IST = timezone(timedelta(hours=5, minutes=30))
+# ---------------- SETTINGS ----------------
+VOTE_MIN = 0.70        # kam se kam 70% indicators ek disha mein (34/48)
+OPP_MAX = 0.15         # ulti disha ke indicators 15% se kam
+FRESH_CANDLES = True   # late entry se bachne ke liye fresh signal filter
+ADX_MIN = 18.0         # 15m chart par minimum trend strength
+RR = (1.5, 2.5, 3.8)   # Target 1, Target 2, Target 3 Risk:Reward ratios
+COOLDOWN_MINS = 120    # ek pair par repeat alert se bachne ka gap (minutes)
 
-MIN_SCORE = int(os.getenv("MIN_SCORE", "8"))
-DAILY_LIMIT = 15
-SIGNALS_PER_SCAN = 3
-SCAN_EVERY_SEC = 600
-COOLDOWN_H = 3
-SWEEP_LOOKBACK = 24
-MAX_RISK_ATR = 2.5
-MIN_RISK_ATR = 1.0
-T_R = (1.5, 2.5, 4.0)
-T_SPLIT = (0.5, 0.25, 0.25)
-TIME_STOP_BARS = 48
-FEE = 0.001
-SLIP = 0.0005
+# Saare Major & Cross Forex Pairs (28 Pairs)
+FOREX_PAIRS = [
+    "EURUSD", "GBPUSD", "USDJPY", "USDCHF", "AUDUSD", "USDCAD", "NZDUSD",
+    "EURGBP", "EURJPY", "EURCHF", "EURAUD", "EURCAD", "EURNZD",
+    "GBPJPY", "GBPCHF", "GBPAUD", "GBPCAD", "GBPNZD",
+    "AUDJPY", "AUDCHF", "AUDCAD", "AUDNZD",
+    "CADJPY", "CADCHF", "CHFJPY", "NZDJPY", "NZDCHF", "NZDCAD"
+]
 
-COINS = ["BTC","ETH","SOL","BNB","XRP","DOGE","ADA","TRX","AVAX","LINK","DOT","LTC","BCH","NEAR",
-         "SUI","APT","ARB","OP","INJ","AAVE","UNI","ATOM","FIL","HBAR","XLM","ETC","RENDER","FET",
-         "TIA","SEI","ONDO","PEPE","WIF","TAO"]
-PAIRS = [c + "USDT" for c in COINS]
+# Telegram Credentials
+TG_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "9205333567:AAE0eDaA-7SOXPIaI3b34vpwj6qGLhgvDfE").strip()
+TG_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "8614440597").strip()
 
-E_STOP = "\U0001F6D1"
-E_LOCK = "\U0001F512"
-E_GREEN = "\U0001F7E2"
-E_RED = "\U0001F534"
+STATE_FILE = Path(__file__).resolve().parent / "forex_full_state.json"
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+GROUPS = {
+    "Trend": ["ema9_21", "ema21_50", "sma20_50", "ema200", "supertrend", "psar", "ichimoku", "di", "linreg"],
+    "Momentum": ["macd", "macd_hist", "rsi", "stoch", "cci", "willr", "roc", "ao"],
+    "Bands": ["bb", "keltner", "donchian"],
+    "PriceAction": ["ha", "three_candles", "structure", "pivot"],
+}
 
-TF = {"15m": ("15m", "15min", "15m", 900), "1h": ("1h", "1hour", "1H", 3600), "4h": ("4h", "4hour", "4H", 14400)}
+STATS = {
+    "data_ok": 0, "no_data": 0, "nan": 0, "rej_session": 0,
+    "rej_agreement": 0, "rej_not_fresh": 0, "rej_adx": 0,
+    "rej_candle": 0, "rej_candle_dir": 0, "rej_rsi_extreme": 0, "signals": 0
+}
 
 
+# ---------------- HELPER FUNCTIONS ----------------
 def now_ist():
-    return datetime.now(IST)
+    return datetime.now(timezone(timedelta(hours=5, minutes=30)))
 
 
-# ---------------- DATA ----------------
-def _clean(df):
-    for c in ["open", "high", "low", "close", "volume"]:
-        df[c] = df[c].astype(float)
-    df["ts"] = df["ts"].astype("int64")
-    df = df.sort_values("ts").drop_duplicates("ts").reset_index(drop=True)
-    return df[["ts", "open", "high", "low", "close", "volume"]]
+def pip_size(pair):
+    return 0.01 if pair.endswith("JPY") else 0.0001
 
 
-def _binance(sym, tf, limit, start=None):
-    p = {"symbol": sym, "interval": TF[tf][0], "limit": limit}
-    if start:
-        p["startTime"] = int(start)
-    r = requests.get("https://api.binance.com/api/v3/klines", params=p, timeout=8)
-    r.raise_for_status()
-    raw = r.json()
-    if not raw:
-        return None
-    df = pd.DataFrame(raw).iloc[:, :6]
-    df.columns = ["ts", "open", "high", "low", "close", "volume"]
-    return _clean(df)
+def fmt(pair, val):
+    return f"{val:.3f}" if pair.endswith("JPY") else f"{val:.5f}"
 
 
-def _okx(sym, tf, limit):
-    r = requests.get("https://www.okx.com/api/v5/market/candles",
-                     params={"instId": sym.replace("USDT", "-USDT"), "bar": TF[tf][2], "limit": str(min(limit, 300))}, timeout=8)
-    raw = r.json().get("data", [])
-    if not raw:
-        return None
-    df = pd.DataFrame(raw).iloc[:, :6]
-    df.columns = ["ts", "open", "high", "low", "close", "volume"]
-    return _clean(df)
+def session_info():
+    dt = now_ist()
+    if dt.weekday() == 5 or (dt.weekday() == 6 and dt.hour < 3):
+        return False, "Weekend Closed", 0
+    hr = dt.hour + dt.minute / 60.0
+    if 12.5 <= hr < 17.5:
+        return True, "London Session", 0.2
+    elif 17.5 <= hr < 22.5:
+        return True, "London / NY Overlap", 0.5
+    elif 22.5 <= hr or hr < 3.5:
+        return True, "New York Session", 0.2
+    else:
+        return True, "Asian / Tokyo Session", 0.0
 
 
-def _kucoin(sym, tf, limit):
-    end = int(time.time())
-    start = end - limit * TF[tf][3]
-    r = requests.get("https://api.kucoin.com/api/v1/market/candles",
-                     params={"type": TF[tf][1], "symbol": sym.replace("USDT", "-USDT"), "startAt": start, "endAt": end}, timeout=8)
-    raw = r.json().get("data", [])
-    if not raw:
-        return None
-    df = pd.DataFrame(raw).iloc[:, :6]
-    df.columns = ["ts", "open", "close", "high", "low", "volume"]
-    df["ts"] = df["ts"].astype("int64") * 1000
-    return _clean(df)
-
-
-def fetch(sym, tf, limit=300):
-    for fn in (_binance, _okx, _kucoin):
-        try:
-            df = fn(sym, tf, limit)
-            if df is not None and len(df) > 60:
-                cutoff = (time.time() * 1000) - TF[tf][3] * 1000
-                return df[df["ts"] <= cutoff].reset_index(drop=True)
-        except Exception:
-            continue
-    return None
-
-
-# ---------------- INDICATORS ----------------
-def ema(s, n):
-    return s.ewm(span=n, adjust=False).mean()
-
-
-def add_base(df):
-    c, h, l = df["close"], df["high"], df["low"]
-    pc = c.shift(1)
-    tr = pd.concat([h - l, (h - pc).abs(), (l - pc).abs()], axis=1).max(axis=1)
-    df["atr"] = tr.ewm(alpha=1 / 14, adjust=False).mean()
-    df["ema20"] = ema(c, 20)
-    df["ema50"] = ema(c, 50)
-    df["ema200"] = ema(c, 200)
-    m = ema(c, 12) - ema(c, 26)
-    df["hist"] = m - m.ewm(span=9, adjust=False).mean()
-    d = c.diff()
-    g = d.clip(lower=0).ewm(alpha=1 / 14, adjust=False).mean()
-    ls = (-d.clip(upper=0)).ewm(alpha=1 / 14, adjust=False).mean()
-    df["rsi"] = 100 - 100 / (1 + g / ls.replace(0, np.nan))
-    up, dn = h.diff(), -l.diff()
-    pdm = pd.Series(np.where((up > dn) & (up > 0), up, 0.0), index=df.index)
-    mdm = pd.Series(np.where((dn > up) & (dn > 0), dn, 0.0), index=df.index)
-    pdi = 100 * pdm.ewm(alpha=1 / 14, adjust=False).mean() / df["atr"].replace(0, np.nan)
-    mdi = 100 * mdm.ewm(alpha=1 / 14, adjust=False).mean() / df["atr"].replace(0, np.nan)
-    dx = 100 * (pdi - mdi).abs() / (pdi + mdi).replace(0, np.nan)
-    df["adx"] = dx.ewm(alpha=1 / 14, adjust=False).mean()
-    df["vol_ratio"] = df["volume"] / df["volume"].rolling(20).mean().replace(0, np.nan)
-    day = pd.to_datetime(df["ts"], unit="ms").dt.date
-    tp = (h + l + c) / 3
-    df["vwap"] = (tp * df["volume"]).groupby(day).cumsum() / df["volume"].groupby(day).cumsum().replace(0, np.nan)
-    return df
-
-
-def htf_trend(df, dur_ms):
-    df = df.copy()
-    df["ema50"], df["ema200"] = ema(df["close"], 50), ema(df["close"], 200)
-    up = (df["close"] > df["ema50"]) & (df["ema50"] > df["ema200"])
-    dn = (df["close"] < df["ema50"]) & (df["ema50"] < df["ema200"])
-    return pd.DataFrame({"avail": df["ts"] + dur_ms, "up": up.astype(int), "dn": dn.astype(int)})
-
-
-def build(df15, df1h, df4h):
-    df = add_base(df15.copy())
-    for name, h, dur in (("h1", df1h, 3600_000), ("h4", df4h, 14400_000)):
-        t = htf_trend(h, dur).rename(columns={"up": name + "_up", "dn": name + "_dn"})
-        df = pd.merge_asof(df.sort_values("ts"), t.sort_values("avail"), left_on="ts", right_on="avail", direction="backward").drop(columns="avail")
-    L = SWEEP_LOOKBACK
-    lo_lvl = df["low"].rolling(L).min().shift(1)
-    hi_lvl = df["high"].rolling(L).max().shift(1)
-    sw_l = (df["low"] < lo_lvl) & (df["close"] > lo_lvl)
-    sw_s = (df["high"] > hi_lvl) & (df["close"] < hi_lvl)
-    df["sweep_long"] = sw_l.rolling(3, min_periods=1).max().astype(bool)
-    df["sweep_short"] = sw_s.rolling(3, min_periods=1).max().astype(bool)
-    df["sw_low"] = df["low"].where(sw_l).rolling(3, min_periods=1).min()
-    df["sw_high"] = df["high"].where(sw_s).rolling(3, min_periods=1).max()
-    body = (df["close"] - df["open"])
-    df["disp_long"] = (body >= 0.4 * df["atr"])
-    df["disp_short"] = (-body >= 0.4 * df["atr"])
-    return df
-
-
-def score_row(r, long):
-    s = 2 + 2 + 2
-    s += 1 if (r["hist"] > 0 if long else r["hist"] < 0) else 0
-    s += 1 if ((45 <= r["rsi"] <= 68) if long else (32 <= r["rsi"] <= 55)) else 0
-    s += 1 if r["adx"] >= 20 else 0
-    s += 1 if r["vol_ratio"] >= 1.3 else 0
-    return s
-
-
-def signal_at(df, i):
-    r = df.iloc[i]
-    need = ["atr", "ema20", "rsi", "adx", "vwap", "vol_ratio", "h1_up", "h4_up"]
-    if r[need].isna().any() or r["atr"] <= 0:
-        return None
-    entry, atr = float(r["close"]), float(r["atr"])
-    res = None
-    if r["sweep_long"] and r["disp_long"] and r["h1_up"] == 1 and r["h4_up"] == 1 and entry > r["vwap"] and entry > r["ema20"]:
-        sl = float(r["sw_low"]) - 0.3 * atr
-        if entry - sl < MIN_RISK_ATR * atr:
-            sl = entry - MIN_RISK_ATR * atr
-        risk = entry - sl
-        if risk <= MAX_RISK_ATR * atr:
-            res = ("LONG", entry, sl, risk, score_row(r, True))
-    if res is None and ALLOW_SHORT and r["sweep_short"] and r["disp_short"] and r["h1_dn"] == 1 and r["h4_dn"] == 1 and entry < r["vwap"] and entry < r["ema20"]:
-        sl = float(r["sw_high"]) + 0.3 * atr
-        if sl - entry < MIN_RISK_ATR * atr:
-            sl = entry + MIN_RISK_ATR * atr
-        risk = sl - entry
-        if risk <= MAX_RISK_ATR * atr:
-            res = ("SHORT", entry, sl, risk, score_row(r, False))
-    if res is None or res[4] < MIN_SCORE:
-        return None
-    side, entry, sl, risk, sc = res
-    k = 1 if side == "LONG" else -1
-    return {"side": side, "entry": entry, "sl": sl, "risk": risk, "score": sc,
-            "targets": [entry + k * x * risk for x in T_R], "rsi": round(float(r["rsi"]), 1),
-            "adx": round(float(r["adx"]), 1), "vol": round(float(r["vol_ratio"]), 2)}
-
-
-# ---------------- BACKTEST ----------------
-def simulate(df, sig, i):
-    k = 1 if sig["side"] == "LONG" else -1
-    e, sl, risk = sig["entry"], sig["sl"], sig["risk"]
-    tg = sig["targets"]
-    left, got, cur_sl, hit = 1.0, 0.0, sl, 0
-    last = min(i + TIME_STOP_BARS, len(df) - 1)
-    for j in range(i + 1, last + 1):
-        hi, lo = df["high"].iloc[j], df["low"].iloc[j]
-        stop_hit = lo <= cur_sl if k == 1 else hi >= cur_sl
-        if stop_hit:
-            got += left * (k * (cur_sl - e) / risk)
-            left = 0
-            break
-        for n in range(hit, 3):
-            t_hit = hi >= tg[n] if k == 1 else lo <= tg[n]
-            if t_hit:
-                got += T_SPLIT[n] * T_R[n]
-                left -= T_SPLIT[n]
-                hit = n + 1
-                if n == 0:
-                    cur_sl = e
-            else:
-                break
-        if hit == 3:
-            left = 0
-            break
-    if left > 1e-9:
-        got += left * (k * (df["close"].iloc[last] - e) / risk)
-    cost = 2 * (FEE + SLIP) * e / risk
-    return got - cost, last
-
-
-def fetch_history(sym, tf, days):
-    out, start = [], int((time.time() - days * 86400) * 1000)
-    while True:
-        d = _binance(sym, tf, 1000, start)
-        if d is None or d.empty:
-            break
-        out.append(d)
-        nxt = int(d["ts"].iloc[-1]) + 1
-        if nxt <= start or len(d) < 1000:
-            break
-        start = nxt
-    return pd.concat(out).drop_duplicates("ts").reset_index(drop=True) if out else None
-
-
-def backtest(sym, days):
-    d15, d1h, d4h = (fetch_history(sym, t, days + (30 if t != "15m" else 0)) for t in ("15m", "1h", "4h"))
-    if d15 is None or d1h is None or d4h is None:
-        print("Data nahi mila")
-        return
-    df = build(d15, d1h, d4h)
-    rs, i = [], 250
-    while i < len(df) - 2:
-        s = signal_at(df, i)
-        if s:
-            r, last = simulate(df, s, i)
-            rs.append(r)
-            i = last + 1
-        else:
-            i += 1
-    if not rs:
-        print("Koi trade nahi bana")
-        return
-    a = np.array(rs)
-    eq = np.cumsum(a)
-    dd = (np.maximum.accumulate(eq) - eq).max()
-    pf = a[a > 0].sum() / abs(a[a < 0].sum()) if (a < 0).any() else float("inf")
-    print(f"{sym} | {days} din | trades: {len(a)} | win%: {100*(a>0).mean():.1f} | avg R: {a.mean():.2f} | "
-          f"total R: {a.sum():.1f} | profit factor: {pf:.2f} | max drawdown: {dd:.1f}R")
-
-
-# ---------------- STATE / TELEGRAM ----------------
 def load_state():
-    today = now_ist().strftime("%Y-%m-%d")
-    st = {"date": today, "count": 0, "cool": {}, "open": []}
     if STATE_FILE.exists():
         try:
-            st.update(json.loads(STATE_FILE.read_text()))
+            return json.loads(STATE_FILE.read_text())
         except Exception:
             pass
-    if st["date"] != today:
-        st["date"], st["count"] = today, 0
-    return st
+    return {"last_sent": {}}
 
 
-def save_state(st):
-    STATE_FILE.write_text(json.dumps(st, indent=2))
-
-
-def tg(msg):
-    print(msg)
-    if not TOKEN or not CHAT_ID:
-        logging.warning("TELEGRAM_TOKEN / TELEGRAM_CHAT_ID set nahi hai")
-        return
+def save_state(state):
     try:
-        requests.post(f"https://api.telegram.org/bot{TOKEN}/sendMessage",
-                      json={"chat_id": CHAT_ID, "text": msg, "parse_mode": "HTML"}, timeout=15).raise_for_status()
+        STATE_FILE.write_text(json.dumps(state, indent=2))
     except Exception as e:
-        logging.error("Telegram error: %s", e)
+        logging.warning("State save error: %s", e)
 
 
-def fp(p):
-    return f"{p:,.2f}" if p >= 1000 else f"{p:.4f}" if p >= 1 else f"{p:.8f}"
-
-
-def analyze(pair):
-    d15, d1h, d4h = fetch(pair, "15m", 400), fetch(pair, "1h", 400), fetch(pair, "4h", 300)
-    if d15 is None or d1h is None or d4h is None:
-        return None
-    df = build(d15, d1h, d4h)
-    s = signal_at(df, len(df) - 1)
-    if s:
-        s["pair"], s["ts"] = pair, int(df["ts"].iloc[-1])
-    return s
-
-
-def track_open(st):
-    keep = []
-    for t in st["open"]:
-        df = fetch(t["pair"], "15m", 100)
-        if df is None:
-            keep.append(t)
-            continue
-        new = df[df["ts"] > t["last_ts"]]
-        k = 1 if t["side"] == "LONG" else -1
-        done = False
-        for _, c in new.iterrows():
-            if (k == 1 and c["low"] <= t["sl"]) or (k == -1 and c["high"] >= t["sl"]):
-                tg(f"{E_STOP if t['hit']==0 else E_LOCK} {t['pair']} SL/Trail hit @ {fp(t['sl'])} (targets hit: {t['hit']}/3)")
-                done = True
-                break
-            while t["hit"] < 3 and ((k == 1 and c["high"] >= t["targets"][t["hit"]]) or (k == -1 and c["low"] <= t["targets"][t["hit"]])):
-                tg(f"\U0001F3AF {t['pair']} T{t['hit']+1} hit @ {fp(t['targets'][t['hit']])}")
-                if t["hit"] == 0:
-                    t["sl"] = t["entry"]
-                t["hit"] += 1
-            if t["hit"] == 3:
-                done = True
-                break
-        if len(new):
-            t["last_ts"] = int(new["ts"].iloc[-1])
-        if (time.time() * 1000 - t["opened"]) > TIME_STOP_BARS * 900_000:
-            done = True
-            tg(f"\U000023F1 {t['pair']} time-stop: trade band karein (market price par)")
-        if not done:
-            keep.append(t)
-    st["open"] = keep
-
-
-def scan(st):
-    track_open(st)
-    if st["count"] >= DAILY_LIMIT:
-        return
-    todo = [p for p in PAIRS if time.time() - st["cool"].get(p, 0) > COOLDOWN_H * 3600
-            and p not in [o["pair"] for o in st["open"]]]
-    with ThreadPoolExecutor(max_workers=6) as ex:
-        found = [s for s in ex.map(lambda p: _safe(analyze, p), todo) if s]
-    logging.info("Scanned %d | signals %d", len(todo), len(found))
-    if not found:
-        return
-    found.sort(key=lambda x: (-x["score"], -x["vol"]))
-    slots = min(SIGNALS_PER_SCAN, DAILY_LIMIT - st["count"])
-    for s in found[:slots]:
-        send_signal(st, s)
-
-
-def send_signal(st, s):
-    st["count"] += 1
-    st["cool"][s["pair"]] = time.time()
-    qty = (CAPITAL * RISK_PCT / 100) / s["risk"]
-    st["open"].append({"pair": s["pair"], "side": s["side"], "entry": s["entry"], "sl": s["sl"], "targets": s["targets"],
-                       "hit": 0, "last_ts": s["ts"], "opened": int(time.time() * 1000)})
-    pct = lambda x: abs(x - s["entry"]) / s["entry"] * 100
-    msg = (f"{E_GREEN if s['side']=='LONG' else E_RED} <b>COINPULSE 360 INTRADAY PRO ({s['score']}/10)</b> #{st['count']}/{DAILY_LIMIT}\n\n"
-           f"\U0001FA99 <b>{s['pair']}</b> | <b>{s['side']}</b> (Intraday, max 12h)\n"
-           f"\U0001F4B0 Entry: <b>{fp(s['entry'])}</b>\n"
-           f"\U0001F6E1 SL: <b>{fp(s['sl'])}</b> (-{pct(s['sl']):.2f}%)\n"
-           f"\U0001F3AF T1 {fp(s['targets'][0])} (+{pct(s['targets'][0]):.2f}%) - 50% book, SL entry par\n"
-           f"\U0001F3AF T2 {fp(s['targets'][1])} (+{pct(s['targets'][1]):.2f}%) - 25% book\n"
-           f"\U0001F3AF T3 {fp(s['targets'][2])} (+{pct(s['targets'][2]):.2f}%) - 25% book\n"
-           f"\U0001F4D0 Qty (risk {RISK_PCT}% of {CAPITAL:.0f}): <b>{qty:.4f}</b>\n"
-           f"\U0001F4C8 ADX {s['adx']} | RSI {s['rsi']} | Vol x{s['vol']}\n"
-           f"\U00002705 4H+1H trend, VWAP, 15m sweep + displacement\n"
-           f"\U000026A0 Profit ki guarantee nahi. Sirf risk wali raqam lagayein.")
-    tg(msg)
-
-
-def _safe(fn, *a):
+def send_telegram(text):
+    if not TG_TOKEN or not TG_CHAT_ID:
+        logging.warning("TELEGRAM_BOT_TOKEN ya TELEGRAM_CHAT_ID missing hai!")
+        return False
+    url = f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage"
     try:
-        return fn(*a)
+        r = requests.post(url, json={"chat_id": TG_CHAT_ID, "text": text, "parse_mode": "HTML"}, timeout=15)
+        if r.status_code == 200:
+            return True
+        logging.error("Telegram API error %s: %s", r.status_code, r.text)
     except Exception as e:
-        logging.debug("err %s", e)
+        logging.error("Telegram send failed: %s", e)
+    return False
+
+
+# ---------------- DATA & BASE INDICATORS ----------------
+def fetch_5m(pair):
+    ticker = f"{pair}=X"
+    try:
+        df = yf.download(ticker, period="7d", interval="5m", progress=False, auto_adjust=False)
+        if df is None or df.empty:
+            return None
+        if isinstance(df.columns, pd.MultiIndex):
+            df.columns = [c[0].lower() for c in df.columns]
+        else:
+            df.columns = [str(c).lower() for c in df.columns]
+        df = df[["open", "high", "low", "close"]].dropna()
+        return df
+    except Exception as e:
+        logging.warning("Fetch failed for %s: %s", pair, e)
         return None
 
 
-def run_once():
-    st = load_state()
-    scan(st)
-    save_state(st)
+def resample15(df5):
+    return df5.resample("15min").agg({
+        "open": "first",
+        "high": "max",
+        "low": "min",
+        "close": "last"
+    }).dropna()
 
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--once", action="store_true")
-    ap.add_argument("--test", action="store_true")
-    ap.add_argument("--loop", action="store_true")
-    ap.add_argument("--backtest", nargs=2, metavar=("PAIR", "DAYS"))
-    a = ap.parse_args()
-    if a.test:
-        tg("\U00002705 COINPULSE 360 test message: Telegram connection sahi hai.")
-    elif a.backtest:
-        backtest(a.backtest[0].upper(), int(a.backtest[1]))
-    elif a.loop:
-        while True:
-            run_once()
-            time.sleep(SCAN_EVERY_SEC)
+def add_ind(df):
+    df = df.copy()
+    h, l, c = df["high"], df["low"], df["close"]
+    df["ema9"] = c.ewm(span=9, adjust=False).mean()
+    df["ema21"] = c.ewm(span=21, adjust=False).mean()
+    df["ema50"] = c.ewm(span=50, adjust=False).mean()
+    df["ema200"] = c.ewm(span=200, adjust=False).mean()
+
+    ema12 = c.ewm(span=12, adjust=False).mean()
+    ema26 = c.ewm(span=26, adjust=False).mean()
+    df["macd"] = ema12 - ema26
+    df["macd_sig"] = df["macd"].ewm(span=9, adjust=False).mean()
+
+    d = c.diff()
+    up, dn = d.clip(lower=0), -d.clip(upper=0)
+    rs = up.ewm(alpha=1/14, adjust=False).mean() / dn.ewm(alpha=1/14, adjust=False).mean().replace(0, np.nan)
+    df["rsi"] = 100 - 100 / (1 + rs)
+
+    pc = c.shift(1)
+    tr = pd.concat([h - l, (h - pc).abs(), (l - pc).abs()], axis=1).max(axis=1)
+    df["atr"] = tr.ewm(alpha=1/14, adjust=False).mean()
+
+    up_m, dn_m = h.diff(), -l.diff()
+    pdm = pd.Series(np.where((up_m > dn_m) & (up_m > 0), up_m, 0.0), index=df.index)
+    mdm = pd.Series(np.where((dn_m > up_m) & (dn_m > 0), dn_m, 0.0), index=df.index)
+    pdi = 100 * pdm.ewm(alpha=1/14, adjust=False).mean() / df["atr"].replace(0, np.nan)
+    mdi = 100 * mdm.ewm(alpha=1/14, adjust=False).mean() / df["atr"].replace(0, np.nan)
+    dx = 100 * (pdi - mdi).abs() / (pdi + mdi).replace(0, np.nan)
+    df["adx"] = dx.ewm(alpha=1/14, adjust=False).mean()
+
+    hl2 = (h + l) / 2
+    atr10 = tr.ewm(alpha=1/10, adjust=False).mean()
+    ub = (hl2 + 3.0 * atr10).values
+    lb = (hl2 - 3.0 * atr10).values
+    cv = c.values
+    st_dir = np.ones(len(df), dtype=int)
+    fub, flb = ub.copy(), lb.copy()
+    for i in range(1, len(df)):
+        fub[i] = ub[i] if (ub[i] < fub[i-1] or cv[i-1] > fub[i-1]) else fub[i-1]
+        flb[i] = lb[i] if (lb[i] > flb[i-1] or cv[i-1] < flb[i-1]) else flb[i-1]
+        if st_dir[i-1] == 1:
+            st_dir[i] = -1 if cv[i] < flb[i] else 1
+        else:
+            st_dir[i] = 1 if cv[i] > fub[i] else -1
+    df["st_dir"] = st_dir
+    return df
+
+
+# ---------------- 48-INDICATOR FULL CONFLUENCE LOGIC ----------------
+def psar(high, low, af0=0.02, afmax=0.2):
+    n = len(high)
+    ps = np.zeros(n); ps[0] = low[0]
+    bull, af, ep = True, af0, high[0]
+    for i in range(1, n):
+        ps[i] = ps[i-1] + af * (ep - ps[i-1])
+        if bull:
+            ps[i] = min(ps[i], low[i-1], low[i-2] if i >= 2 else low[i-1])
+            if low[i] < ps[i]:
+                bull, ps[i], ep, af = False, ep, low[i], af0
+            elif high[i] > ep:
+                ep, af = high[i], min(af + af0, afmax)
+        else:
+            ps[i] = max(ps[i], high[i-1], high[i-2] if i >= 2 else high[i-1])
+            if high[i] > ps[i]:
+                bull, ps[i], ep, af = True, ep, high[i], af0
+            elif low[i] < ep:
+                ep, af = low[i], min(af + af0, afmax)
+    return ps
+
+
+def extra(df):
+    df = df.copy()
+    o, h, l, c = df["open"], df["high"], df["low"], df["close"]
+    df["sma20"], df["sma50"] = c.rolling(20).mean(), c.rolling(50).mean()
+    df["psar"] = psar(h.values, l.values)
+    tenkan = (h.rolling(9).max() + l.rolling(9).min()) / 2
+    kijun = (h.rolling(26).max() + l.rolling(26).min()) / 2
+    df["spanA"] = ((tenkan + kijun) / 2).shift(26)
+    df["spanB"] = ((h.rolling(52).max() + l.rolling(52).min()) / 2).shift(26)
+    up, dn = h.diff(), -l.diff()
+    atr = df["atr"].replace(0, np.nan)
+    df["pdi"] = 100 * pd.Series(np.where((up > dn) & (up > 0), up, 0.0), index=df.index).ewm(alpha=1/14, adjust=False).mean() / atr
+    df["mdi"] = 100 * pd.Series(np.where((dn > up) & (dn > 0), dn, 0.0), index=df.index).ewm(alpha=1/14, adjust=False).mean() / atr
+    x = np.arange(20) - 9.5
+    df["linreg"] = c.rolling(20).apply(lambda y: (x * y).sum() / (x ** 2).sum(), raw=True)
+    ll14, hh14 = l.rolling(14).min(), h.rolling(14).max()
+    rngs = (hh14 - ll14).replace(0, np.nan)
+    df["stk"] = 100 * (c - ll14) / rngs
+    df["std"] = df["stk"].rolling(3).mean()
+    tp = (h + l + c) / 3
+    mad = tp.rolling(20).apply(lambda y: np.abs(y - y.mean()).mean(), raw=True).replace(0, np.nan)
+    df["cci"] = (tp - tp.rolling(20).mean()) / (0.015 * mad)
+    df["willr"] = -100 * (hh14 - c) / rngs
+    df["roc"] = c.pct_change(10)
+    hl2 = (h + l) / 2
+    df["ao"] = hl2.rolling(5).mean() - hl2.rolling(34).mean()
+    mid, sd = c.rolling(20).mean(), c.rolling(20).std().replace(0, np.nan)
+    df["pctb"] = (c - (mid - 2 * sd)) / (4 * sd)
+    df["ema20"] = c.ewm(span=20, adjust=False).mean()
+    df["don_mid"] = (h.rolling(20).max() + l.rolling(20).min()) / 2
+    hac = ((o + h + l + c) / 4).values
+    hao = np.zeros(len(df)); hao[0] = (o.iloc[0] + c.iloc[0]) / 2
+    for i in range(1, len(df)):
+        hao[i] = (hao[i-1] + hac[i-1]) / 2
+    df["ha_c"], df["ha_o"] = hac, hao
+    df["hh10"], df["ll10"] = h.rolling(10).max(), l.rolling(10).min()
+    daily = df.resample("1D").agg({"high": "max", "low": "min", "close": "last"}).dropna()
+    piv = ((daily["high"] + daily["low"] + daily["close"]) / 3).shift(1)
+    df["pivot"] = piv.reindex(df.index, method="ffill")
+    return df
+
+
+def sg(up, dn):
+    return pd.Series(np.where(up, 1, np.where(dn, -1, 0)), index=up.index)
+
+
+def votes(d):
+    c = d["close"]
+    hist = d["macd"] - d["macd_sig"]
+    v = pd.DataFrame(index=d.index)
+    v["ema9_21"] = sg(d["ema9"] > d["ema21"], d["ema9"] < d["ema21"])
+    v["ema21_50"] = sg(d["ema21"] > d["ema50"], d["ema21"] < d["ema50"])
+    v["sma20_50"] = sg(d["sma20"] > d["sma50"], d["sma20"] < d["sma50"])
+    v["ema200"] = sg(c > d["ema200"], c < d["ema200"])
+    v["supertrend"] = sg(d["st_dir"] == 1, d["st_dir"] == -1)
+    v["psar"] = sg(c > d["psar"], c < d["psar"])
+    top, bot = d[["spanA", "spanB"]].max(axis=1), d[["spanA", "spanB"]].min(axis=1)
+    v["ichimoku"] = sg((c > top) & top.notna(), (c < bot) & bot.notna())
+    v["di"] = sg(d["pdi"] > d["mdi"], d["pdi"] < d["mdi"])
+    v["linreg"] = sg(d["linreg"] > 0, d["linreg"] < 0)
+    v["macd"] = sg(d["macd"] > d["macd_sig"], d["macd"] < d["macd_sig"])
+    v["macd_hist"] = sg((hist > 0) & (hist > hist.shift(1)), (hist < 0) & (hist < hist.shift(1)))
+    v["rsi"] = sg((d["rsi"] > 55) & (d["rsi"] < 75), (d["rsi"] < 45) & (d["rsi"] > 25))
+    v["stoch"] = sg((d["stk"] > d["std"]) & (d["stk"] < 85), (d["stk"] < d["std"]) & (d["stk"] > 15))
+    v["cci"] = sg(d["cci"] > 0, d["cci"] < 0)
+    v["willr"] = sg(d["willr"] > -50, d["willr"] < -50)
+    v["roc"] = sg(d["roc"] > 0, d["roc"] < 0)
+    v["ao"] = sg((d["ao"] > 0) & (d["ao"] > d["ao"].shift(1)), (d["ao"] < 0) & (d["ao"] < d["ao"].shift(1)))
+    v["bb"] = sg((d["pctb"] > 0.5) & (d["pctb"] < 1.0), (d["pctb"] < 0.5) & (d["pctb"] > 0))
+    v["keltner"] = sg(c > d["ema20"], c < d["ema20"])
+    v["donchian"] = sg(c > d["don_mid"], c < d["don_mid"])
+    v["ha"] = sg(d["ha_c"] > d["ha_o"], d["ha_c"] < d["ha_o"])
+    v["three_candles"] = sg((c > c.shift(1)) & (c.shift(1) > c.shift(2)), (c < c.shift(1)) & (c.shift(1) < c.shift(2)))
+    v["structure"] = sg((d["hh10"] > d["hh10"].shift(10)) & (d["ll10"] > d["ll10"].shift(10)),
+                        (d["hh10"] < d["hh10"].shift(10)) & (d["ll10"] < d["ll10"].shift(10)))
+    v["pivot"] = sg(c > d["pivot"], c < d["pivot"])
+    return v
+
+
+def analyze_full(pair, df5_raw):
+    ok, sess_name, sess_bonus = session_info()
+    if not ok:
+        STATS["rej_session"] += 1
+        return None
+    if df5_raw is None or len(df5_raw) < 300:
+        STATS["no_data"] += 1
+        return None
+    d5 = extra(add_ind(df5_raw.iloc[:-1]))
+    d15 = extra(add_ind(resample15(df5_raw).iloc[:-1]))
+    if len(d15) < 80:
+        STATS["no_data"] += 1
+        return None
+    v5 = votes(d5)
+    v15 = votes(d15).shift(1).reindex(d5.index, method="ffill").add_prefix("h_")
+    vall = pd.concat([v5, v15], axis=1).fillna(0)
+    total = vall.shape[1]
+    buy = (vall == 1).sum(axis=1) / total
+    sell = (vall == -1).sum(axis=1) / total
+    c, h = d5.iloc[-1], d15.iloc[-1]
+    if any(pd.isna(c[k]) for k in ["atr", "rsi", "adx"]) or pd.isna(h["adx"]):
+        STATS["nan"] += 1
+        return None
+    STATS["data_ok"] += 1
+    b, s = float(buy.iloc[-1]), float(sell.iloc[-1])
+    logging.info("AGREE %-7s buy=%3.0f%% sell=%3.0f%%", pair, b * 100, s * 100)
+
+    if b >= VOTE_MIN and s <= OPP_MAX:
+        long = True
+    elif s >= VOTE_MIN and b <= OPP_MAX:
+        long = False
     else:
-        run_once()
+        STATS["rej_agreement"] += 1
+        return None
+
+    ser = buy if long else sell
+    if FRESH_CANDLES and not (ser.iloc[-4:-1] < VOTE_MIN).any():
+        STATS["rej_not_fresh"] += 1
+        return None
+    if h["adx"] < ADX_MIN:
+        STATS["rej_adx"] += 1
+        return None
+
+    rng, body = c["high"] - c["low"], abs(c["close"] - c["open"])
+    if rng <= 0 or body / rng < 0.30 or rng > 3.0 * c["atr"]:
+        STATS["rej_candle"] += 1
+        return None
+    if (long and c["close"] <= c["open"]) or ((not long) and c["close"] >= c["open"]):
+        STATS["rej_candle_dir"] += 1
+        return None
+    if (long and c["rsi"] > 76) or ((not long) and c["rsi"] < 24):
+        STATS["rej_rsi_extreme"] += 1
+        return None
+
+    agree = b if long else s
+    last = vall.iloc[-1]
+    want = 1 if long else -1
+    gtxt = []
+    for g, names in GROUPS.items():
+        cols = [n for n in names] + ["h_" + n for n in names]
+        gtxt.append(f"{g} {int((last[cols] == want).sum())}/{len(cols)}")
+    n_agree = int((last == want).sum())
+
+    entry, atr = float(c["close"]), float(c["atr"])
+    swing = float(d5.iloc[-7:-1]["low"].min()) if long else float(d5.iloc[-7:-1]["high"].max())
+    raw = (entry - (swing - 0.2 * atr)) if long else ((swing + 0.2 * atr) - entry)
+    risk = min(max(raw, 1.2 * atr), 2.5 * atr)
+    sgn = 1 if long else -1
+    sl = entry - sgn * risk
+    t1, t2, t3 = (entry + sgn * risk * r for r in RR)
+    bucket = "90%+" if agree >= 0.9 else ("80-89%" if agree >= 0.8 else "70-79%")
+    STATS["signals"] += 1
+
+    return {
+        "pair": pair,
+        "side": "BUY" if long else "SELL",
+        "entry": entry,
+        "sl": sl,
+        "t1": t1,
+        "t2": t2,
+        "t3": t3,
+        "risk_pips": risk / pip_size(pair),
+        "score": min(round(7 + agree * 3 + sess_bonus, 1), 9.8),
+        "setup": f"Agreement {bucket}",
+        "session": sess_name,
+        "agree_txt": f"{n_agree}/{total} indicators ({agree*100:.0f}%)",
+        "groups": " | ".join(gtxt)
+    }
+
+
+def msg_full(s):
+    e = "🟢" if s["side"] == "BUY" else "🔴"
+    pp, f = pip_size(s["pair"]), (lambda v: fmt(s["pair"], v))
+    return (
+        f"{e} <b>FULL-CONFLUENCE SIGNAL — {s['pair']}</b>\n\n"
+        f"📈 Action: <b>{s['side']}</b>\n"
+        f"🗳️ Agreement: <b>{s['agree_txt']}</b>\n"
+        f"⭐ Score: <b>{s['score']}/10</b>\n"
+        f"🎯 Entry: <b>{f(s['entry'])}</b>\n\n"
+        f"✅ Target 1: <b>{f(s['t1'])}</b> (+{abs(s['t1']-s['entry'])/pp:.1f} pips)\n"
+        f"✅ Target 2: <b>{f(s['t2'])}</b> (+{abs(s['t2']-s['entry'])/pp:.1f} pips)\n"
+        f"✅ Target 3: <b>{f(s['t3'])}</b> (+{abs(s['t3']-s['entry'])/pp:.1f} pips)\n"
+        f"🛡️ Stop-Loss: <b>{f(s['sl'])}</b> (-{s['risk_pips']:.1f} pips)\n\n"
+        f"📐 {s['groups']}\n"
+        f"🕒 Session: <i>{s['session']}</i>\n"
+        f"⏰ {now_ist().strftime('%I:%M %p IST')}\n\n"
+        f"💡 <i>T1 par aadhi position book karke SL entry par laayein. 1% risk. Ye guarantee nahi hai.</i>"
+    )
+
+
+def run_scanner():
+    ok, sess_name, _ = session_info()
+    if not ok:
+        logging.info("Forex market band hai (%s). Scan skip.", sess_name)
+        return
+
+    state = load_state()
+    last_sent = state.get("last_sent", {})
+    now_ts = time.time()
+
+    for pair in FOREX_PAIRS:
+        prev_ts = last_sent.get(pair, 0)
+        if now_ts - prev_ts < COOLDOWN_MINS * 60:
+            continue
+
+        df5 = fetch_5m(pair)
+        sig = analyze_full(pair, df5)
+        if sig:
+            sent = send_telegram(msg_full(sig))
+            if sent:
+                last_sent[pair] = now_ts
+                state["last_sent"] = last_sent
+                save_state(state)
+                logging.info("SIGNAL SENT: %s %s", pair, sig["side"])
+        time.sleep(0.5)
+
+    logging.info("SCAN DONE | Stats: %s", STATS)
+
+
+def run_forever():
+    while True:
+        run_scanner()
+        time.sleep(300)
 
 
 if __name__ == "__main__":
-    main()
+    if os.getenv("GITHUB_ACTIONS") == "true":
+        run_scanner()
+    else:
+        run_forever()
